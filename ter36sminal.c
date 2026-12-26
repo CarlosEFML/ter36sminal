@@ -48,6 +48,10 @@ static SDL_Renderer *renderer;
 static SDL_Texture *texture;
 static unsigned char pending[QUEUE];
 static size_t qlen;
+#define HISTORY_LINES 1000
+static Cell history[HISTORY_LINES][COLS];
+static int history_head, history_count, history_view;
+static int clamp(int v, int lo, int hi);
 static const uint32_t palette[16] = {0x101712, 0xb84d50, 0x69c17c, 0xc5a45b, 0x6d9ed4, 0xb783ce, 0x65c3c5, 0xd0d8ce, 0x66756b, 0xf07878, 0x9de5a8, 0xf2d783, 0x91baff, 0xd9a5f0, 0x8ee5e7, 0xffffff};
 
 /* 8x16 monochrome font rasterized from DejaVu Sans Mono.
@@ -239,6 +243,7 @@ static void reset_term(void)
 {
     reset_screen(&primary);
     reset_screen(&alternate);
+    history_head = history_count = history_view = 0;
     s = &primary;
     fg = 7;
     bg = 0;
@@ -255,13 +260,32 @@ static int clamp(int v, int lo, int hi) {
         v; 
 }
 
+static void history_push(const Cell *line)
+{
+    memcpy(history[history_head], line, sizeof history[history_head]);
+    history_head = (history_head + 1) % HISTORY_LINES;
+    if (history_count < HISTORY_LINES)
+        history_count++;
+}
+
 static void scroll_up(int n)
 {
     n = clamp(n, 0, s->bot - s->top + 1);
+    if (n == 0)
+        return;
+
+    /* Only full-screen scrolling on the primary screen enters scrollback. */
+    if (s == &primary && s->top == 0 && s->bot == ROWS - 1)
+        for (int y = 0; y < n; y++)
+            history_push(s->c[y]);
+
     for (int y = s->top; y <= s->bot - n; y++)
         memcpy(s->c[y], s->c[y + n], sizeof s->c[y]);
     for (int y = s->bot - n + 1; y <= s->bot; y++)
         clearrow(y, 0, COLS);
+
+    if (history_view > history_count)
+        history_view = history_count;
 }
 
 static void scroll_down(int n)
@@ -593,14 +617,44 @@ static void csi(char c)
 }
 
 static int utf_left;
+static unsigned utf_code;
+
+static unsigned char utf8_latin_fallback(unsigned cp)
+{
+    switch (cp) {
+    case 0x00c0: case 0x00c1: case 0x00c2: case 0x00c3: case 0x00c4:
+    case 0x00e0: case 0x00e1: case 0x00e2: case 0x00e3: case 0x00e4:
+        return 'a';
+    case 0x00c8: case 0x00c9: case 0x00ca: case 0x00cb:
+    case 0x00e8: case 0x00e9: case 0x00ea: case 0x00eb:
+        return 'e';
+    case 0x00cc: case 0x00cd: case 0x00ce: case 0x00cf:
+    case 0x00ec: case 0x00ed: case 0x00ee: case 0x00ef:
+        return 'i';
+    case 0x00d2: case 0x00d3: case 0x00d4: case 0x00d5: case 0x00d6:
+    case 0x00f2: case 0x00f3: case 0x00f4: case 0x00f5: case 0x00f6:
+        return 'o';
+    case 0x00d9: case 0x00da: case 0x00db: case 0x00dc:
+    case 0x00f9: case 0x00fa: case 0x00fb: case 0x00fc:
+        return 'u';
+    case 0x00c7: case 0x00e7:
+        return 'c';
+    case 0x00d1: case 0x00f1:
+        return 'n';
+    default:
+        return '?';
+    }
+}
+
 static void parse_byte(unsigned char c)
 {
     if (state == 0 && utf_left)
     {
         if ((c & 0xc0) == 0x80)
         {
+            utf_code = (utf_code << 6) | (c & 0x3f);
             if (--utf_left == 0)
-                putchar_term('?');
+                putchar_term(utf8_latin_fallback(utf_code));
             return;
         }
         utf_left = 0;
@@ -608,12 +662,18 @@ static void parse_byte(unsigned char c)
     }
     if (state == 0 && c >= 128)
     {
-        if (c >= 0xc2 && c <= 0xdf)
+        if (c >= 0xc2 && c <= 0xdf) {
             utf_left = 1;
-        else if (c >= 0xe0 && c <= 0xef)
+            utf_code = c & 0x1f;
+        }
+        else if (c >= 0xe0 && c <= 0xef) {
             utf_left = 2;
-        else if (c >= 0xf0 && c <= 0xf4)
+            utf_code = c & 0x0f;
+        }
+        else if (c >= 0xf0 && c <= 0xf4) {
             utf_left = 3;
+            utf_code = c & 0x07;
+        }
         else
             putchar_term('?');
         return;
@@ -783,7 +843,21 @@ static void key(SDL_KeyboardEvent e)
     }
     SDL_Keycode k = e.keysym.sym;
     int ctrl = e.keysym.mod & KMOD_CTRL;
+    int shift = e.keysym.mod & KMOD_SHIFT;
     char b[16];
+
+    if (shift && k == SDLK_PAGEUP)
+    {
+        history_view = clamp(history_view + ROWS - 1, 0, history_count);
+        dirty = 1;
+        return;
+    }
+    if (shift && k == SDLK_PAGEDOWN)
+    {
+        history_view = clamp(history_view - (ROWS - 1), 0, history_count);
+        dirty = 1;
+        return;
+    }
     if (ctrl && k >= SDLK_a && k <= SDLK_z)
     {
         b[0] = (char)(k - SDLK_a + 1);
@@ -850,10 +924,21 @@ static void draw(void)
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
     int cursorblink = (SDL_GetTicks() / 500) % 2 == 0;
+    int history_start = history_count - history_view;
+    int history_oldest = (history_head - history_count + HISTORY_LINES) % HISTORY_LINES;
     for (int y = 0; y < ROWS; y++)
         for (int x = 0; x < COLS; x++)
         {
-            Cell c = s->c[y][x];
+            int line = history_start + y;
+            Cell c;
+            if (line < 0)
+                c = (Cell){' ', 7, 0, 0};
+            else if (line < history_count)
+                c = history[(history_oldest + line) % HISTORY_LINES][x];
+            else if (line - history_count < ROWS)
+                c = s->c[line - history_count][x];
+            else
+                c = (Cell){' ', 7, 0, 0};
             int f = c.fg, g = c.bg;
             if (c.attr & 1 && f < 8)
                 f += 8;
@@ -863,7 +948,7 @@ static void draw(void)
                 f = g;
                 g = t;
             }
-            if (visible && cursorblink && x == s->x && y == s->y)
+            if (history_view == 0 && visible && cursorblink && x == s->x && y == s->y)
             {
                 int t = f;
                 f = g;
@@ -937,7 +1022,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
-    window = SDL_CreateWindow("R36S Terminal", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W, H, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    window = SDL_CreateWindow("ter36sminal", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W, H, SDL_WINDOW_FULLSCREEN_DESKTOP);
     if (!window)
     {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
