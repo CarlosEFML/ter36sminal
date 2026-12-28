@@ -21,14 +21,14 @@
 #include <locale.h>
 #include <poll.h>
 
-#define TER36SMINAL_VERSION "0.3.2.2"
-#define COLS 80
-#define ROWS 30
-#define CW 8
-#define CH 16
-#define W (COLS * CW)
-#define H (ROWS * CH)
+#define TER36SMINAL_VERSION "0.3.3"
+#define MAX_COLS 80
+#define MAX_ROWS 30
 #define QUEUE 65536
+
+static int cols = 80, rows = 30, cw = 8, ch = 16;
+static int screen_w = 640, screen_h = 480;
+static int output_scale = 1;
 
 /* R36S raw SDL joystick button indices. */
 #ifndef RAW_SELECT_BUTTON
@@ -45,7 +45,7 @@ typedef struct
 } Cell;
 typedef struct
 {
-    Cell c[ROWS][COLS];
+    Cell c[MAX_ROWS][MAX_COLS];
     int x, y, top, bot, wrap;
 } Screen;
 
@@ -68,7 +68,7 @@ static int joystick_count;
 static unsigned char pending[QUEUE];
 static size_t qlen;
 #define HISTORY_LINES 1000
-static Cell history[HISTORY_LINES][COLS];
+static Cell history[HISTORY_LINES][MAX_COLS];
 static int history_head, history_count, history_view;
 static int clamp(int v, int lo, int hi);
 static const uint32_t palette[16] = {0x101712, 0xb84d50, 0x69c17c, 0xc5a45b, 0x6d9ed4, 0xb783ce, 0x65c3c5, 0xd0d8ce, 0x66756b, 0xf07878, 0x9de5a8, 0xf2d783, 0x91baff, 0xd9a5f0, 0x8ee5e7, 0xffffff};
@@ -261,12 +261,12 @@ static Cell blank(void) {
 
 static void clearrow(int y, int a, int b)
 {
-    if (y < 0 || y >= ROWS)
+    if (y < 0 || y >= rows)
         return;
     if (a < 0)
         a = 0;
-    if (b > COLS)
-        b = COLS;
+    if (b > cols)
+        b = cols;
     for (int x = a; x < b; x++)
         s->c[y][x] = blank();
 }
@@ -274,9 +274,9 @@ static void clearrow(int y, int a, int b)
 static void reset_screen(Screen *t)
 {
     memset(t, 0, sizeof(*t));
-    t->bot = ROWS - 1;
-    for (int y = 0; y < ROWS; y++)
-        for (int x = 0; x < COLS; x++)
+    t->bot = rows - 1;
+    for (int y = 0; y < rows; y++)
+        for (int x = 0; x < cols; x++)
             t->c[y][x] = (Cell){' ', 7, 0, 0};
 }
 
@@ -316,14 +316,14 @@ static void scroll_up(int n)
         return;
 
     /* Only full-screen scrolling on the primary screen enters scrollback. */
-    if (s == &primary && s->top == 0 && s->bot == ROWS - 1)
+    if (s == &primary && s->top == 0 && s->bot == rows - 1)
         for (int y = 0; y < n; y++)
             history_push(s->c[y]);
 
     for (int y = s->top; y <= s->bot - n; y++)
         memcpy(s->c[y], s->c[y + n], sizeof s->c[y]);
     for (int y = s->bot - n + 1; y <= s->bot; y++)
-        clearrow(y, 0, COLS);
+        clearrow(y, 0, cols);
 
     if (history_view > history_count)
         history_view = history_count;
@@ -335,14 +335,14 @@ static void scroll_down(int n)
     for (int y = s->bot; y >= s->top + n; y--)
         memcpy(s->c[y], s->c[y - n], sizeof s->c[y]);
     for (int y = s->top; y < s->top + n; y++)
-        clearrow(y, 0, COLS);
+        clearrow(y, 0, cols);
 }
 
 static void index_down(void)
 {
     if (s->y == s->bot)
         scroll_up(1);
-    else if (s->y < ROWS - 1)
+    else if (s->y < rows - 1)
         s->y++;
 }
 
@@ -400,9 +400,9 @@ static void putchar_term(uint32_t c)
         }
     }
     if (insert_mode)
-        memmove(&s->c[s->y][s->x + 1], &s->c[s->y][s->x], (size_t)(COLS - s->x - 1) * sizeof(Cell));
+        memmove(&s->c[s->y][s->x + 1], &s->c[s->y][s->x], (size_t)(cols - s->x - 1) * sizeof(Cell));
     s->c[s->y][s->x] = (Cell){c, fg, bg, attr};
-    if (s->x == COLS - 1)
+    if (s->x == cols - 1)
         s->wrap = 1;
     else
         s->x++;
@@ -558,37 +558,37 @@ static void csi(char c)
     case 'J':
         if (params[0] == 2 || params[0] == 3)
         {
-            for (int j = 0; j < ROWS; j++)
-                clearrow(j, 0, COLS);
+            for (int j = 0; j < rows; j++)
+                clearrow(j, 0, cols);
         }
         else if (params[0] == 1)
         {
             for (int j = 0; j < y; j++)
-                clearrow(j, 0, COLS);
+                clearrow(j, 0, cols);
             clearrow(y, 0, x + 1);
         }
         else
         {
-            clearrow(y, x, COLS);
-            for (int j = y + 1; j < ROWS; j++)
-                clearrow(j, 0, COLS);
+            clearrow(y, x, cols);
+            for (int j = y + 1; j < rows; j++)
+                clearrow(j, 0, cols);
         }
         break;
     case 'K':
         if (params[0] == 2)
-            clearrow(y, 0, COLS);
+            clearrow(y, 0, cols);
         else if (params[0] == 1)
             clearrow(y, 0, x + 1);
         else
-            clearrow(y, x, COLS);
+            clearrow(y, x, cols);
         break;
     case 'm':
         sgr();
         break;
     case 'r':
     {
-        int t = p(0, 1) - 1, b = p(1, ROWS) - 1;
-        if (t >= 0 && b < ROWS && t < b)
+        int t = p(0, 1) - 1, b = p(1, rows) - 1;
+        if (t >= 0 && b < rows && t < b)
         {
             s->top = t;
             s->bot = b;
@@ -604,14 +604,14 @@ static void csi(char c)
         scroll_down(n);
         break;
     case '@':
-        n = clamp(n, 0, COLS - x);
-        memmove(&s->c[y][x + n], &s->c[y][x], (size_t)(COLS - x - n) * sizeof(Cell));
+        n = clamp(n, 0, cols - x);
+        memmove(&s->c[y][x + n], &s->c[y][x], (size_t)(cols - x - n) * sizeof(Cell));
         clearrow(y, x, x + n);
         break;
     case 'P':
-        n = clamp(n, 0, COLS - x);
-        memmove(&s->c[y][x], &s->c[y][x + n], (size_t)(COLS - x - n) * sizeof(Cell));
-        clearrow(y, COLS - n, COLS);
+        n = clamp(n, 0, cols - x);
+        memmove(&s->c[y][x], &s->c[y][x + n], (size_t)(cols - x - n) * sizeof(Cell));
+        clearrow(y, cols - n, cols);
         break;
     case 'X':
         clearrow(y, x, x + n);
@@ -662,13 +662,13 @@ static void csi(char c)
     default:
         break;
     }
-    s->x = clamp(s->x, 0, COLS - 1);
-    s->y = clamp(s->y, 0, ROWS - 1);
+    s->x = clamp(s->x, 0, cols - 1);
+    s->y = clamp(s->y, 0, rows - 1);
 }
 
 /* Additional glyphs rasterized from DejaVu Sans Mono, under the license above.
  * Latin-1, Latin Extended-A, punctuation, box drawing and block elements. */
-static const struct { uint32_t cp; unsigned char bits[CH]; } unicode_font[] = {
+static const struct { uint32_t cp; unsigned char bits[16]; } unicode_font[] = {
     {0x00a0, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {0x00a1, {0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x10, 0x00, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x00, 0x00}},
     {0x00a2, {0x00, 0x00, 0x00, 0x08, 0x08, 0x1c, 0x2c, 0x68, 0x68, 0x68, 0x2c, 0x1c, 0x08, 0x08, 0x00, 0x00}},
@@ -1328,7 +1328,7 @@ static void parse_byte(unsigned char c)
     }
     else if (c == '\t')
     {
-        s->x = clamp((s->x + 8) & ~7, 0, COLS - 1);
+        s->x = clamp((s->x + 8) & ~7, 0, cols - 1);
         s->wrap = 0;
     }
     else if (c >= 32 && c < 127)
@@ -1345,10 +1345,10 @@ static void parse(const char *b, size_t n)
 static int start_shell(void)
 {
     struct winsize ws = {0};
-    ws.ws_col = COLS;
-    ws.ws_row = ROWS;
-    ws.ws_xpixel = W;
-    ws.ws_ypixel = H;
+    ws.ws_col = cols;
+    ws.ws_row = rows;
+    ws.ws_xpixel = screen_w;
+    ws.ws_ypixel = screen_h;
     child = forkpty(&master, NULL, NULL, &ws);
     if (child < 0)
         return -1;
@@ -1398,13 +1398,13 @@ static void key(SDL_KeyboardEvent e)
 
     if (shift && k == SDLK_PAGEUP)
     {
-        history_view = clamp(history_view + ROWS - 1, 0, history_count);
+        history_view = clamp(history_view + rows - 1, 0, history_count);
         dirty = 1;
         return;
     }
     if (shift && k == SDLK_PAGEDOWN)
     {
-        history_view = clamp(history_view - (ROWS - 1), 0, history_count);
+        history_view = clamp(history_view - (rows - 1), 0, history_count);
         dirty = 1;
         return;
     }
@@ -1476,8 +1476,8 @@ static void draw(void)
     int cursorblink = (SDL_GetTicks() / 500) % 2 == 0;
     int history_start = history_count - history_view;
     int history_oldest = (history_head - history_count + HISTORY_LINES) % HISTORY_LINES;
-    for (int y = 0; y < ROWS; y++)
-        for (int x = 0; x < COLS; x++)
+    for (int y = 0; y < rows; y++)
+        for (int x = 0; x < cols; x++)
         {
             int line = history_start + y;
             Cell c;
@@ -1485,7 +1485,7 @@ static void draw(void)
                 c = (Cell){' ', 7, 0, 0};
             else if (line < history_count)
                 c = history[(history_oldest + line) % HISTORY_LINES][x];
-            else if (line - history_count < ROWS)
+            else if (line - history_count < rows)
                 c = s->c[line - history_count][x];
             else
                 c = (Cell){' ', 7, 0, 0};
@@ -1504,19 +1504,23 @@ static void draw(void)
                 f = g;
                 g = t;
             }
-            SDL_Rect r = {x * CW, y * CH, CW, CH};
+            SDL_Rect r = {x * cw, y * ch, cw, ch};
             rgb(color_from_index(g));
             SDL_RenderFillRect(renderer, &r);
             if (c.ch != ' ')
             {
                 rgb(color_from_index(f));
                 const unsigned char *glyph = glyph_for(c.ch);
-                for (int j = 0; j < CH; j++)
+                for (int j = 0; j < ch; j++)
                 {
-                    unsigned bits = glyph[j];
-                    for (int i = 0; i < CW; i++)
-                        if (bits & (128u >> i))
-                            SDL_RenderDrawPoint(renderer, x * CW + i, y * CH + j);
+                    int source_y = j * 16 / ch;
+                    unsigned bits = glyph[source_y];
+                    for (int i = 0; i < cw; i++)
+                    {
+                        int source_x = i * 8 / cw;
+                        if (bits & (128u >> source_x))
+                            SDL_RenderDrawPoint(renderer, x * cw + i, y * ch + j);
+                    }
                 }
             }
         }
@@ -1663,10 +1667,58 @@ static void cleanup(void)
     SDL_Quit();
 }
 
+static int configure_display(int argc, char **argv)
+{
+    const char *font = "small";
+
+    for (int i = 1; i < argc; i++)
+    {
+        if (!strcmp(argv[i], "--font") && i + 1 < argc)
+            font = argv[++i];
+        else if (!strcmp(argv[i], "--scale") && i + 1 < argc)
+        {
+            output_scale = atoi(argv[++i]);
+            if (output_scale != 1 && output_scale != 2)
+                return -1;
+        }
+        else if (!strcmp(argv[i], "--help"))
+        {
+            printf("Usage: %s [--font small|normal|large] [--scale 1|2]\n", argv[0]);
+            return 1;
+        }
+        else
+            return -1;
+    }
+
+    if (!strcmp(font, "small"))
+    {
+        cw = 8; ch = 16; cols = 80; rows = 30;
+    }
+    else if (!strcmp(font, "normal"))
+    {
+        cw = 10; ch = 20; cols = 64; rows = 24;
+    }
+    else if (!strcmp(font, "large"))
+    {
+        cw = 12; ch = 24; cols = 53; rows = 20;
+    }
+    else
+        return -1;
+
+    screen_w = cols * cw;
+    screen_h = rows * ch;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    int config = configure_display(argc, argv);
+    if (config != 0)
+    {
+        if (config < 0)
+            fprintf(stderr, "Invalid arguments. Use --help for usage.\n");
+        return config < 0 ? 1 : 0;
+    }
     setlocale(LC_CTYPE, "");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) < 0)
@@ -1674,7 +1726,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
-    window = SDL_CreateWindow("ter36sminal", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W, H, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    window = SDL_CreateWindow("ter36sminal", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, screen_w * output_scale, screen_h * output_scale, (output_scale == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
     if (!window)
     {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
@@ -1690,8 +1742,8 @@ int main(int argc, char **argv)
         cleanup();
         return 1;
     }
-    SDL_RenderSetLogicalSize(renderer, W, H);
-    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, W, H);
+    SDL_RenderSetLogicalSize(renderer, screen_w, screen_h);
+    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, screen_w, screen_h);
     if (!texture)
     {
         fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError());
