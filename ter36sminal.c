@@ -21,7 +21,7 @@
 #include <locale.h>
 #include <poll.h>
 
-#define TER36SMINAL_VERSION "0.3.1"
+#define TER36SMINAL_VERSION "0.3.2.2"
 #define COLS 80
 #define ROWS 30
 #define CW 8
@@ -30,14 +30,7 @@
 #define H (ROWS * CH)
 #define QUEUE 65536
 
-/* SDL game-controller mapping: standard BACK/START on the R36S.
- * Override at compile time if your device uses different buttons. */
-#ifndef EXIT_SELECT_BUTTON
-#define EXIT_SELECT_BUTTON SDL_CONTROLLER_BUTTON_BACK
-#endif
-#ifndef EXIT_START_BUTTON
-#define EXIT_START_BUTTON SDL_CONTROLLER_BUTTON_START
-#endif
+/* R36S raw SDL joystick button indices. */
 #ifndef RAW_SELECT_BUTTON
 #define RAW_SELECT_BUTTON 12
 #endif
@@ -63,8 +56,15 @@ static pid_t child = -1;
 static SDL_Window *window;
 static SDL_Renderer *renderer;
 static SDL_Texture *texture;
-static SDL_GameController *controller;
-static SDL_Joystick *raw_joystick;
+typedef struct
+{
+    SDL_GameController *controller;
+    SDL_Joystick *joystick;
+    SDL_JoystickID id;
+} InputDevice;
+
+static InputDevice *joysticks;
+static int joystick_count;
 static unsigned char pending[QUEUE];
 static size_t qlen;
 #define HISTORY_LINES 1000
@@ -1527,54 +1527,108 @@ static void draw(void)
     SDL_RenderPresent(renderer);
 }
 
-static void open_controller(void)
+static void close_joystick(int i)
 {
-    if (controller || raw_joystick) return;
-    for (int i = 0; i < SDL_NumJoysticks(); i++)
+    InputDevice *device = &joysticks[i];
+    if (device->controller)
+        SDL_GameControllerClose(device->controller);
+    else
+        SDL_JoystickClose(device->joystick);
+    joystick_count--;
+    if (i < joystick_count)
+        memmove(&joysticks[i], &joysticks[i + 1],
+                (size_t)(joystick_count - i) * sizeof(*joysticks));
+}
+
+static void open_joysticks(void)
+{
+    for (int i = joystick_count - 1; i >= 0; i--)
+        if (!SDL_JoystickGetAttached(joysticks[i].joystick))
+            close_joystick(i);
+
+    int n = SDL_NumJoysticks();
+    for (int i = 0; i < n; i++)
     {
+        SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
+        int found = 0;
+        for (int j = 0; j < joystick_count; j++)
+            if (joysticks[j].id == id)
+                found = 1;
+        if (found || id < 0)
+            continue;
+
+        InputDevice device = {0};
+        device.id = id;
         if (SDL_IsGameController(i))
         {
-            controller = SDL_GameControllerOpen(i);
-            if (controller) return;
+            device.controller = SDL_GameControllerOpen(i);
+            if (device.controller)
+                device.joystick = SDL_GameControllerGetJoystick(device.controller);
+        }
+        /* Raw fallback is only for devices without a usable controller mapping. */
+        if (!device.controller)
+            device.joystick = SDL_JoystickOpen(i);
+        if (!device.joystick)
+            continue;
+
+        InputDevice *list = realloc(joysticks,
+            (size_t)(joystick_count + 1) * sizeof(*joysticks));
+        if (!list)
+        {
+            if (device.controller)
+                SDL_GameControllerClose(device.controller);
+            else
+                SDL_JoystickClose(device.joystick);
+            continue;
+        }
+        joysticks = list;
+        joysticks[joystick_count++] = device;
+    }
+}
+
+static void check_exit_buttons(void)
+{
+    SDL_GameControllerUpdate();
+    SDL_JoystickUpdate();
+    for (int i = 0; i < joystick_count; i++)
+    {
+        InputDevice *device = &joysticks[i];
+        int select_pressed, start_pressed;
+        if (!SDL_JoystickGetAttached(device->joystick))
+            continue;
+        if (device->controller &&
+            SDL_GameControllerGetAttached(device->controller) &&
+            SDL_GameControllerGetBindForButton(device->controller, SDL_CONTROLLER_BUTTON_BACK).bindType != SDL_CONTROLLER_BINDTYPE_NONE &&
+            SDL_GameControllerGetBindForButton(device->controller, SDL_CONTROLLER_BUTTON_START).bindType != SDL_CONTROLLER_BINDTYPE_NONE)
+        {
+            select_pressed = SDL_GameControllerGetButton(device->controller,
+                                                         SDL_CONTROLLER_BUTTON_BACK);
+            start_pressed = SDL_GameControllerGetButton(device->controller,
+                                                        SDL_CONTROLLER_BUTTON_START);
+        }
+        else
+        {
+            /* Older SDL versions or incomplete mappings use the raw pair. */
+            if (SDL_JoystickNumButtons(device->joystick) <= RAW_SELECT_BUTTON ||
+                SDL_JoystickNumButtons(device->joystick) <= RAW_START_BUTTON)
+                continue;
+            select_pressed = SDL_JoystickGetButton(device->joystick, RAW_SELECT_BUTTON);
+            start_pressed = SDL_JoystickGetButton(device->joystick, RAW_START_BUTTON);
+        }
+        if (select_pressed && start_pressed)
+        {
+            running = 0;
+            return;
         }
     }
-    for (int i = 0; i < SDL_NumJoysticks(); i++)
-    {
-        raw_joystick = SDL_JoystickOpen(i);
-        if (raw_joystick) break;
-    }
-}
-
-static void controller_button(SDL_ControllerButtonEvent e)
-{
-    if (!controller || e.which != SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller)))
-        return;
-    if (SDL_GameControllerGetButton(controller, EXIT_SELECT_BUTTON) &&
-        SDL_GameControllerGetButton(controller, EXIT_START_BUTTON))
-        running = 0;
-}
-
-static void raw_button(SDL_JoyButtonEvent e)
-{
-    if (!raw_joystick || e.which != SDL_JoystickInstanceID(raw_joystick))
-        return;
-    if (SDL_JoystickGetButton(raw_joystick, RAW_SELECT_BUTTON) &&
-        SDL_JoystickGetButton(raw_joystick, RAW_START_BUTTON))
-        running = 0;
 }
 
 static void cleanup(void)
 {
-    if (raw_joystick)
-    {
-        SDL_JoystickClose(raw_joystick);
-        raw_joystick = NULL;
-    }
-    if (controller)
-    {
-        SDL_GameControllerClose(controller);
-        controller = NULL;
-    }
+    while (joystick_count > 0)
+        close_joystick(joystick_count - 1);
+    free(joysticks);
+    joysticks = NULL;
     if (master >= 0)
     {
         close(master);
@@ -1614,6 +1668,7 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
     setlocale(LC_CTYPE, "");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) < 0)
     {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -1650,7 +1705,7 @@ int main(int argc, char **argv)
         cleanup();
         return 1;
     }
-    open_controller();
+    open_joysticks();
     SDL_StartTextInput();
     int lastblink = -1;
     while (running)
@@ -1662,35 +1717,19 @@ int main(int argc, char **argv)
                 running = 0;
             else if (e.type == SDL_WINDOWEVENT)
                 dirty = 1;
-            else if (e.type == SDL_CONTROLLERDEVICEADDED)
-                open_controller();
-            else if (e.type == SDL_CONTROLLERDEVICEREMOVED)
-            {
-                if (controller && e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller)))
-                {
-                    SDL_GameControllerClose(controller);
-                    controller = NULL;
-                    open_controller();
-                }
-            }
-            else if (e.type == SDL_CONTROLLERBUTTONDOWN)
-                controller_button(e.cbutton);
-            else if (e.type == SDL_JOYDEVICEADDED)
-                open_controller();
-            else if (e.type == SDL_JOYDEVICEREMOVED && raw_joystick &&
-                     e.jdevice.which == SDL_JoystickInstanceID(raw_joystick))
-            {
-                SDL_JoystickClose(raw_joystick);
-                raw_joystick = NULL;
-                open_controller();
-            }
+            else if (e.type == SDL_JOYDEVICEADDED || e.type == SDL_JOYDEVICEREMOVED ||
+                     e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED)
+                open_joysticks();
             else if (e.type == SDL_JOYBUTTONDOWN)
-                raw_button(e.jbutton);
+                check_exit_buttons();
             else if (e.type == SDL_KEYDOWN)
                 key(e.key);
             else if (e.type == SDL_TEXTINPUT && !(SDL_GetModState() & KMOD_CTRL))
                 sendstr(e.text.text);
         }
+        check_exit_buttons();
+        if (!running)
+            break;
         struct pollfd pfd = {master, POLLIN | (qlen ? POLLOUT : 0), 0};
         poll(&pfd, 1, 8);
         if (pfd.revents & POLLIN)
