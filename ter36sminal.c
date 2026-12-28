@@ -21,6 +21,7 @@
 #include <locale.h>
 #include <poll.h>
 
+#define TER36SMINAL_VERSION "0.3.1"
 #define COLS 80
 #define ROWS 30
 #define CW 8
@@ -53,6 +54,28 @@ static Cell history[HISTORY_LINES][COLS];
 static int history_head, history_count, history_view;
 static int clamp(int v, int lo, int hi);
 static const uint32_t palette[16] = {0x101712, 0xb84d50, 0x69c17c, 0xc5a45b, 0x6d9ed4, 0xb783ce, 0x65c3c5, 0xd0d8ce, 0x66756b, 0xf07878, 0x9de5a8, 0xf2d783, 0x91baff, 0xd9a5f0, 0x8ee5e7, 0xffffff};
+
+static uint32_t color_from_index(int index)
+{
+    static const unsigned char levels[6] = {0, 95, 135, 175, 215, 255};
+
+    index = clamp(index, 0, 255);
+    if (index < 16)
+        return palette[index];
+    if (index < 232)
+    {
+        int n = index - 16;
+        unsigned r = levels[n / 36];
+        unsigned g = levels[(n / 6) % 6];
+        unsigned b = levels[n % 6];
+        return (r << 16) | (g << 8) | b;
+    }
+    else
+    {
+        unsigned gray = 8 + (unsigned)(index - 232) * 10;
+        return (gray << 16) | (gray << 8) | gray;
+    }
+}
 
 /* 8x16 monochrome font rasterized from DejaVu Sans Mono.
  * Copyright (c) 2003 Bitstream, Inc. All Rights Reserved.
@@ -462,6 +485,15 @@ static void sgr(void)
             fg = 7;
         else if (v == 49)
             bg = 0;
+        else if ((v == 38 || v == 48) && i + 2 < np && params[i + 1] == 5)
+        {
+            int color = clamp(params[i + 2], 0, 255);
+            if (v == 38)
+                fg = color;
+            else
+                bg = color;
+            i += 2;
+        }
     }
 }
 
@@ -738,10 +770,11 @@ static void parse_byte(unsigned char c)
             {
                 if (*q >= '0' && *q <= '9')
                 {
-                    if (params[np - 1] < 10000)
-                        params[np - 1] = params[np - 1] * 10 + *q - '0';
+                    int digit = *q - '0';
+                    if (params[np - 1] <= 999)
+                        params[np - 1] = params[np - 1] * 10 + digit;
                 }
-                else if (*q == ';' && np < 32)
+                else if ((*q == ';' || *q == ':') && np < 32)
                     np++;
             }
             csi((char)c);
@@ -807,7 +840,7 @@ static int start_shell(void)
         const char *sh = getenv("R36S_SHELL");
         if (!sh || !*sh)
             sh = "/bin/bash";
-        setenv("TERM", "xterm", 1);
+        setenv("TERM", "xterm-256color", 1);
         unsetenv("COLORTERM");
         execl(sh, sh, "-i", (char *)NULL);
         perror("exec shell");
@@ -955,11 +988,11 @@ static void draw(void)
                 g = t;
             }
             SDL_Rect r = {x * CW, y * CH, CW, CH};
-            rgb(palette[g]);
+            rgb(color_from_index(g));
             SDL_RenderFillRect(renderer, &r);
             if (c.ch < 128 && c.ch != ' ')
             {
-                rgb(palette[f]);
+                rgb(color_from_index(f));
                 for (int j = 0; j < CH; j++)
                 {
                     unsigned bits = font[c.ch][j];
