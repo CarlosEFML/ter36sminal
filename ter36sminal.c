@@ -21,7 +21,7 @@
 #include <locale.h>
 #include <poll.h>
 
-#define TER36SMINAL_VERSION "0.3.3"
+#define TER36SMINAL_VERSION "0.3.4"
 #define MAX_COLS 80
 #define MAX_ROWS 30
 #define QUEUE 65536
@@ -51,6 +51,14 @@ typedef struct
 
 static Screen primary, alternate, *s = &primary;
 static int fg = 7, bg = 0, attr, visible = 1, appcursor, insert_mode, origin_mode, autowrap = 1;
+enum { ATTR_BOLD=1, ATTR_REVERSE=2, ATTR_DIM=4, ATTR_UNDERLINE=8,
+       ATTR_ITALIC=16, ATTR_CONCEAL=32, ATTR_STRIKE=64 };
+typedef struct { int x,y,fg,bg,attr,wrap,origin,g0,g1,gl; } SavedCursor;
+static SavedCursor saved[2];
+static int tabs[MAX_COLS], g0, g1, gl, charset_target;
+static int cursor_style = 1; /* DECSCUSR: 1..6 */
+static int csi_prefix, csi_intermediate, csi_invalid;
+
 static int master = -1, running = 1, child_done, dirty = 1;
 static pid_t child = -1;
 static SDL_Window *window;
@@ -71,6 +79,7 @@ static size_t qlen;
 static Cell history[HISTORY_LINES][MAX_COLS];
 static int history_head, history_count, history_view;
 static int clamp(int v, int lo, int hi);
+static void reset_compat(void);
 static const uint32_t palette[16] = {0x101712, 0xb84d50, 0x69c17c, 0xc5a45b, 0x6d9ed4, 0xb783ce, 0x65c3c5, 0xd0d8ce, 0x66756b, 0xf07878, 0x9de5a8, 0xf2d783, 0x91baff, 0xd9a5f0, 0x8ee5e7, 0xffffff};
 
 static uint32_t color_from_index(int index)
@@ -292,6 +301,7 @@ static void reset_term(void)
     visible = 1;
     appcursor = insert_mode = origin_mode = 0;
     autowrap = 1;
+    reset_compat();
 }
 
 static int clamp(int v, int lo, int hi) { 
@@ -307,6 +317,8 @@ static void history_push(const Cell *line)
     history_head = (history_head + 1) % HISTORY_LINES;
     if (history_count < HISTORY_LINES)
         history_count++;
+    if (history_view > 0)
+        history_view = clamp(history_view + 1, 0, history_count);
 }
 
 static void scroll_up(int n)
@@ -399,7 +411,7 @@ static void putchar_term(uint32_t c)
             index_down();
         }
     }
-    if (insert_mode)
+    if (insert_mode && s->x + 1 < cols)
         memmove(&s->c[s->y][s->x + 1], &s->c[s->y][s->x], (size_t)(cols - s->x - 1) * sizeof(Cell));
     s->c[s->y][s->x] = (Cell){c, fg, bg, attr};
     if (s->x == cols - 1)
@@ -411,30 +423,64 @@ static void putchar_term(uint32_t c)
 static int params[32], np, priv;
 static char seq[256];
 static int slen, state;
-static int savedx, savedy, sfg, sbg, sattr;
-static Screen *saved_screen;
 static int p(int i, int def) { return i >= np || params[i] == 0 ? def : params[i]; }
+static int screen_id(void) { return s == &alternate; }
+
+static void home_cursor(void)
+{
+    s->x = 0;
+    s->y = origin_mode ? s->top : 0;
+    s->wrap = 0;
+}
+
+static void reset_compat(void)
+{
+    memset(saved, 0, sizeof saved);
+    for (int i = 0; i < 2; i++) saved[i].fg = 7;
+    for (int i = 0; i < MAX_COLS; i++) tabs[i] = i > 0 && i % 8 == 0;
+    g0 = g1 = gl = 0;
+    cursor_style = 1;
+}
+
 static void save_cursor(void)
 {
-    saved_screen = s;
-    savedx = s->x;
-    savedy = s->y;
-    sfg = fg;
-    sbg = bg;
-    sattr = attr;
+    saved[screen_id()] = (SavedCursor){s->x,s->y,fg,bg,attr,s->wrap,
+                                      origin_mode,g0,g1,gl};
 }
 
 static void restore_cursor(void)
 {
-    if (saved_screen == s)
+    SavedCursor *v = &saved[screen_id()];
+    origin_mode = v->origin;
+    s->x = clamp(v->x, 0, cols - 1);
+    s->y = clamp(v->y, origin_mode ? s->top : 0,
+                 origin_mode ? s->bot : rows - 1);
+    fg=v->fg; bg=v->bg; attr=v->attr;
+    s->wrap = v->wrap && autowrap && s->x == cols - 1;
+    g0=v->g0; g1=v->g1; gl=v->gl;
+}
+
+static void switch_screen(int on, int mode)
+{
+    if (on && s == &primary)
     {
-        s->x = savedx;
-        s->y = savedy;
-        fg = sfg;
-        bg = sbg;
-        attr = sattr;
+        if (mode == 1049) save_cursor();
+        s = &alternate;
+        if (mode == 1049)
+        {
+            reset_screen(s);
+            fg=7; bg=0; attr=0;
+            origin_mode=0;
+        }
+        history_view=0;
     }
-    s->wrap = 0;
+    else if (!on && s == &alternate)
+    {
+        if (mode == 1047) reset_screen(s);
+        s = &primary;
+        if (mode == 1049) restore_cursor();
+        history_view=0;
+    }
 }
 
 static void modes(int on)
@@ -447,24 +493,23 @@ static void modes(int on)
             if (v == 1)
                 appcursor = on;
             else if (v == 6)
+            {
                 origin_mode = on;
+                home_cursor();
+            }
             else if (v == 7)
+            {
                 autowrap = on;
+                if (!on) s->wrap = 0;
+            }
             else if (v == 25)
                 visible = on;
             else if (v == 47 || v == 1047 || v == 1049)
+                switch_screen(on, v);
+            else if (v == 1048)
             {
-                if (on)
-                {
-                    save_cursor();
-                    s = &alternate;
-                    reset_screen(s);
-                }
-                else
-                {
-                    s = &primary;
-                    restore_cursor();
-                }
+                if (on) save_cursor();
+                else restore_cursor();
             }
         }
         else if (v == 4)
@@ -485,12 +530,18 @@ static void sgr(void)
         }
         else if (v == 1)
             attr |= 1;
-        else if (v == 7)
-            attr |= 2;
-        else if (v == 22)
-            attr &= ~1;
-        else if (v == 27)
-            attr &= ~2;
+        else if (v == 2) attr |= ATTR_DIM;
+        else if (v == 3) attr |= ATTR_ITALIC;
+        else if (v == 4) attr |= ATTR_UNDERLINE;
+        else if (v == 7) attr |= ATTR_REVERSE;
+        else if (v == 8) attr |= ATTR_CONCEAL;
+        else if (v == 9) attr |= ATTR_STRIKE;
+        else if (v == 22) attr &= ~(ATTR_BOLD | ATTR_DIM);
+        else if (v == 23) attr &= ~ATTR_ITALIC;
+        else if (v == 24) attr &= ~ATTR_UNDERLINE;
+        else if (v == 27) attr &= ~ATTR_REVERSE;
+        else if (v == 28) attr &= ~ATTR_CONCEAL;
+        else if (v == 29) attr &= ~ATTR_STRIKE;
         else if (v >= 30 && v <= 37)
             fg = v - 30;
         else if (v >= 40 && v <= 47)
@@ -518,7 +569,25 @@ static void sgr(void)
 static void csi(char c)
 {
     int n = p(0, 1), x = s->x, y = s->y;
-    s->wrap = 0;
+    int ymin = origin_mode ? s->top : 0, ymax = origin_mode ? s->bot : rows-1;
+    if (csi_invalid) return;
+    if (csi_intermediate)
+    {
+        if (csi_intermediate == ' ' && !csi_prefix && c == 'q' &&
+            params[0] >= 0 && params[0] <= 6)
+            cursor_style = params[0] ? params[0] : 1;
+        return;
+    }
+    if (csi_prefix && !(csi_prefix == '?' &&
+        (c == 'h' || c == 'l' || c == 'n'))) 
+    {
+        if (c == 'c' && csi_prefix == '>' && params[0] == 0)
+            sendstr("\033[>0;34;0c");
+        return;
+    }
+    if (c != 'm' && c != 'h' && c != 'l' && c != 'n' && c != 'c' &&
+        c != 's' && c != 'u')
+        s->wrap = 0;
     switch (c)
     {
     case 'A':
@@ -556,10 +625,15 @@ static void csi(char c)
         s->x = p(1, 1) - 1;
         break;
     case 'J':
-        if (params[0] == 2 || params[0] == 3)
+        if (params[0] == 2)
         {
             for (int j = 0; j < rows; j++)
                 clearrow(j, 0, cols);
+        }
+        else if (params[0] == 3)
+        {
+            if (s == &primary)
+                history_head = history_count = history_view = 0;
         }
         else if (params[0] == 1)
         {
@@ -592,8 +666,7 @@ static void csi(char c)
         {
             s->top = t;
             s->bot = b;
-            s->x = 0;
-            s->y = origin_mode ? t : 0;
+            home_cursor();
         }
     }
     break;
@@ -605,12 +678,14 @@ static void csi(char c)
         break;
     case '@':
         n = clamp(n, 0, cols - x);
-        memmove(&s->c[y][x + n], &s->c[y][x], (size_t)(cols - x - n) * sizeof(Cell));
+        if (x + n < cols)
+            memmove(&s->c[y][x + n], &s->c[y][x], (size_t)(cols - x - n) * sizeof(Cell));
         clearrow(y, x, x + n);
         break;
     case 'P':
         n = clamp(n, 0, cols - x);
-        memmove(&s->c[y][x], &s->c[y][x + n], (size_t)(cols - x - n) * sizeof(Cell));
+        if (x + n < cols)
+            memmove(&s->c[y][x], &s->c[y][x + n], (size_t)(cols - x - n) * sizeof(Cell));
         clearrow(y, cols - n, cols);
         break;
     case 'X':
@@ -630,8 +705,30 @@ static void csi(char c)
         {
             int t = s->top;
             s->top = y;
-            scroll_up(n);
+            int count = clamp(n, 0, s->bot - y + 1);
+            for (int j = y; j <= s->bot - count; j++)
+                memcpy(s->c[j], s->c[j + count], sizeof s->c[j]);
+            for (int j = s->bot - count + 1; j <= s->bot; j++)
+                clearrow(j, 0, cols);
             s->top = t;
+        }
+        break;
+    case 'g':
+        if (params[0] == 0) tabs[x] = 0;
+        else if (params[0] == 3) memset(tabs, 0, sizeof tabs);
+        break;
+    case 'I':
+        while (n-- > 0) {
+            int next = s->x + 1;
+            while (next < cols-1 && !tabs[next]) next++;
+            s->x = clamp(next, 0, cols-1);
+        }
+        break;
+    case 'Z':
+        while (n-- > 0) {
+            int next = s->x - 1;
+            while (next > 0 && !tabs[next]) next--;
+            s->x = clamp(next, 0, cols-1);
         }
         break;
     case 's':
@@ -647,23 +744,26 @@ static void csi(char c)
         modes(0);
         break;
     case 'n':
-        if (params[0] == 5)
+        if (params[0] == 5 && !priv)
             sendstr("\033[0n");
         else if (params[0] == 6)
         {
             char b[32];
-            snprintf(b, sizeof b, "\033[%d;%dR", y + 1, x + 1);
+            snprintf(b, sizeof b, priv ? "\033[?%d;%dR" : "\033[%d;%dR",
+                     y + 1 - (origin_mode ? s->top : 0), x + 1);
             sendstr(b);
         }
         break;
     case 'c':
-        sendstr("\033[?1;0c");
+        if (params[0] == 0) sendstr("\033[?1;2c");
         break;
     default:
         break;
     }
+    ymin = origin_mode ? s->top : 0;
+    ymax = origin_mode ? s->bot : rows - 1;
     s->x = clamp(s->x, 0, cols - 1);
-    s->y = clamp(s->y, 0, rows - 1);
+    s->y = clamp(s->y, ymin, ymax);
 }
 
 /* Additional glyphs rasterized from DejaVu Sans Mono, under the license above.
@@ -1169,6 +1269,7 @@ static const struct { uint32_t cp; unsigned char bits[16]; } unicode_font[] = {
 
 static const unsigned char *glyph_for(uint32_t cp)
 {
+    if (cp >= 0x23ba && cp <= 0x23bd) return font['-'];
     if (cp < 128) return font[cp];
     size_t lo = 0, hi = sizeof unicode_font / sizeof unicode_font[0];
     while (lo < hi)
@@ -1185,8 +1286,21 @@ static const unsigned char *glyph_for(uint32_t cp)
 static int utf_left;
 static uint32_t utf_code, utf_min;
 
+static uint32_t dec_graphic(unsigned char c)
+{
+    static const uint32_t map[] = {
+        0x25c6,0x2592,0x2409,0x240c,0x240d,0x240a,0x00b0,0x00b1,
+        0x2424,0x240b,0x2518,0x2510,0x250c,0x2514,0x253c,0x23ba,
+        0x23bb,0x2500,0x23bc,0x23bd,0x251c,0x2524,0x2534,0x252c,
+        0x2502,0x2264,0x2265,0x03c0,0x2260,0x00a3,0x00b7
+    };
+    return c >= '`' && c <= '~' ? map[c-'`'] : c;
+}
+
 static void parse_byte(unsigned char c)
 {
+    /* C0 controls remain meaningful even in CSI; CAN/SUB cancel. */
+    if (state && (c == 24 || c == 26)) { state=0; utf_left=0; return; }
     if (state == 0 && utf_left)
     {
         if ((c & 0xc0) == 0x80)
@@ -1197,9 +1311,7 @@ static void parse_byte(unsigned char c)
                 uint32_t cp = utf_code;
                 if (cp < utf_min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
                     cp = 0xfffd;
-                /* Combining marks do not consume an additional terminal cell. */
-                if (!(cp >= 0x300 && cp <= 0x36f))
-                    putchar_term(cp);
+                if (!(cp >= 0x300 && cp <= 0x36f)) putchar_term(cp);
             }
             return;
         }
@@ -1209,30 +1321,18 @@ static void parse_byte(unsigned char c)
     if (state == 0 && c >= 128)
     {
         if (c >= 0xc2 && c <= 0xdf) {
-            utf_left = 1;
-            utf_code = c & 0x1f;
-            utf_min = 0x80;
-        }
-        else if (c >= 0xe0 && c <= 0xef) {
-            utf_left = 2;
-            utf_code = c & 0x0f;
-            utf_min = 0x800;
-        }
-        else if (c >= 0xf0 && c <= 0xf4) {
-            utf_left = 3;
-            utf_code = c & 0x07;
-            utf_min = 0x10000;
-        }
-        else
-            putchar_term(0xfffd);
+            utf_left=1; utf_code=c&0x1f; utf_min=0x80;
+        } else if (c >= 0xe0 && c <= 0xef) {
+            utf_left=2; utf_code=c&0x0f; utf_min=0x800;
+        } else if (c >= 0xf0 && c <= 0xf4) {
+            utf_left=3; utf_code=c&0x07; utf_min=0x10000;
+        } else putchar_term(0xfffd);
         return;
     }
     if (state == 3)
     {
-        if (c == 7)
-            state = 0;
-        else if (c == 27)
-            state = 4;
+        if (c == 7) state=0;
+        else if (c == 27) state=4;
         return;
     }
     if (state == 4)
@@ -1242,65 +1342,67 @@ static void parse_byte(unsigned char c)
     }
     if (state == 1)
     {
-        state = 0;
-        if (c == '[')
-        {
-            state = 2;
-            slen = 0;
-        }
-        else if (c == ']')
-            state = 3;
-        else if (c == '7')
-            save_cursor();
-        else if (c == '8')
-            restore_cursor();
-        else if (c == 'D')
-            index_down();
-        else if (c == 'M')
-            reverse_index();
-        else if (c == 'E')
-        {
-            s->x = 0;
-            index_down();
-        }
-        else if (c == 'c')
-            reset_term();
-        else if (c == '(' || c == ')')
-            state = 5;
+        state=0;
+        if (c=='[') { state=2; slen=0; }
+        else if (c==']' || c=='P' || c=='_' || c=='^') state=3;
+        else if (c=='7') save_cursor();
+        else if (c=='8') restore_cursor();
+        else if (c=='D') { s->wrap=0; index_down(); }
+        else if (c=='M') { s->wrap=0; reverse_index(); }
+        else if (c=='E') { s->wrap=0; s->x=0; index_down(); }
+        else if (c=='H') tabs[s->x]=1;
+        else if (c=='c') reset_term();
+        else if (c=='(' || c==')') { charset_target=c==')'; state=5; }
         return;
     }
     if (state == 5)
     {
-        state = 0;
+        if (c=='0' || c=='B') {
+            if (charset_target) g1=c=='0'; else g0=c=='0';
+        }
+        state=0;
+        return;
+    }
+    if (state == 6)
+    {
+        if (c==27) state=1;
+        else if (c>=0x40 && c<=0x7e) state=0;
         return;
     }
     if (state == 2)
     {
-        if (c >= 0x40 && c <= 0x7e)
+        if (c==27) { state=1; return; }
+        if (c<32 || c==127) return;
+        if (c>=0x40 && c<=0x7e)
         {
-            seq[slen] = 0;
-            memset(params, 0, sizeof params);
-            np = 1;
-            priv = seq[0] == '?';
-            char *q = seq + priv;
-            for (; *q; q++)
+            seq[slen]=0;
+            memset(params,0,sizeof params);
+            np=1; priv=0; csi_prefix=0; csi_intermediate=0; csi_invalid=0;
+            int j=0;
+            if (seq[0]>=0x3c && seq[0]<=0x3f) csi_prefix=seq[j++];
+            priv=csi_prefix=='?';
+            for (;seq[j];j++)
             {
-                if (*q >= '0' && *q <= '9')
+                unsigned char q=(unsigned char)seq[j];
+                if (q>='0' && q<='9' && !csi_intermediate)
                 {
-                    int digit = *q - '0';
-                    if (params[np - 1] <= 999)
-                        params[np - 1] = params[np - 1] * 10 + digit;
+                    int *v=&params[np-1];
+                    *v = *v > 10000 ? 100000 : *v*10+q-'0';
                 }
-                else if ((*q == ';' || *q == ':') && np < 32)
-                    np++;
+                else if (q==';' && !csi_intermediate)
+                {
+                    if (np<32) np++; else csi_invalid=1;
+                }
+                else if (q>=0x20 && q<=0x2f && !csi_intermediate)
+                    csi_intermediate=q;
+                else csi_invalid=1; /* includes unsupported colon subparameters */
             }
             csi((char)c);
-            state = 0;
+            state=0;
         }
-        else if (slen < 254)
-            seq[slen++] = (char)c;
-        else
-            state = 0;
+        else if (slen<254 && c>=0x20 && c<=0x3f)
+            seq[slen++]=(char)c;
+        else state=6;
         return;
     }
     if (c == 27)
@@ -1308,8 +1410,9 @@ static void parse_byte(unsigned char c)
         state = 1;
         return;
     }
-    if (c == 7)
-        return;
+    if (c == 7) return;
+    if (c == 14) { gl=1; return; }
+    if (c == 15) { gl=0; return; }
     if (c == '\r')
     {
         s->x = 0;
@@ -1328,11 +1431,13 @@ static void parse_byte(unsigned char c)
     }
     else if (c == '\t')
     {
-        s->x = clamp((s->x + 8) & ~7, 0, cols - 1);
-        s->wrap = 0;
+        int next=s->x+1;
+        while (next<cols-1 && !tabs[next]) next++;
+        s->x=clamp(next,0,cols-1);
+        s->wrap=0;
     }
     else if (c >= 32 && c < 127)
-        putchar_term(c);
+        putchar_term((gl ? g1 : g0) ? dec_graphic(c) : c);
 }
 
 static void parse(const char *b, size_t n)
@@ -1474,7 +1579,9 @@ static void draw(void)
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
     int cursorblink = (SDL_GetTicks() / 500) % 2 == 0;
-    int history_start = history_count - history_view;
+    int active_history = s == &primary ? history_count : 0;
+    int view = s == &primary ? history_view : 0;
+    int history_start = active_history - view;
     int history_oldest = (history_head - history_count + HISTORY_LINES) % HISTORY_LINES;
     for (int y = 0; y < rows; y++)
         for (int x = 0; x < cols; x++)
@@ -1483,22 +1590,24 @@ static void draw(void)
             Cell c;
             if (line < 0)
                 c = (Cell){' ', 7, 0, 0};
-            else if (line < history_count)
+            else if (line < active_history)
                 c = history[(history_oldest + line) % HISTORY_LINES][x];
-            else if (line - history_count < rows)
-                c = s->c[line - history_count][x];
+            else if (line - active_history < rows)
+                c = s->c[line - active_history][x];
             else
                 c = (Cell){' ', 7, 0, 0};
             int f = c.fg, g = c.bg;
-            if (c.attr & 1 && f < 8)
+            if (c.attr & ATTR_BOLD && f < 8)
                 f += 8;
-            if (c.attr & 2)
+            if (c.attr & ATTR_REVERSE)
             {
                 int t = f;
                 f = g;
                 g = t;
             }
-            if (history_view == 0 && visible && cursorblink && x == s->x && y == s->y)
+            int cursor_here = view == 0 && visible &&
+                (cursor_style % 2 == 0 || cursorblink) && x == s->x && y == s->y;
+            if (cursor_here && cursor_style <= 2)
             {
                 int t = f;
                 f = g;
@@ -1507,9 +1616,11 @@ static void draw(void)
             SDL_Rect r = {x * cw, y * ch, cw, ch};
             rgb(color_from_index(g));
             SDL_RenderFillRect(renderer, &r);
-            if (c.ch != ' ')
+            if (c.ch != ' ' && !(c.attr & ATTR_CONCEAL))
             {
-                rgb(color_from_index(f));
+                uint32_t ink=color_from_index(f);
+                if (c.attr & ATTR_DIM) ink=(ink & 0xfefefeu)>>1;
+                rgb(ink);
                 const unsigned char *glyph = glyph_for(c.ch);
                 for (int j = 0; j < ch; j++)
                 {
@@ -1519,9 +1630,30 @@ static void draw(void)
                     {
                         int source_x = i * 8 / cw;
                         if (bits & (128u >> source_x))
-                            SDL_RenderDrawPoint(renderer, x * cw + i, y * ch + j);
+                        {
+                            int dx = i;
+                            if (c.attr & ATTR_ITALIC) dx += (ch/2-j)/(ch/4+1);
+                            if (dx >= 0 && dx < cw)
+                                SDL_RenderDrawPoint(renderer, x*cw+dx, y*ch+j);
+                        }
                     }
                 }
+            }
+            if (!(c.attr & ATTR_CONCEAL) && (c.attr & (ATTR_UNDERLINE | ATTR_STRIKE)))
+            {
+                rgb(color_from_index(f));
+                if (c.attr & ATTR_UNDERLINE)
+                    SDL_RenderDrawLine(renderer,x*cw,(y+1)*ch-2,(x+1)*cw-1,(y+1)*ch-2);
+                if (c.attr & ATTR_STRIKE)
+                    SDL_RenderDrawLine(renderer,x*cw,y*ch+ch/2,(x+1)*cw-1,y*ch+ch/2);
+            }
+            if (cursor_here && cursor_style > 2)
+            {
+                rgb(color_from_index(f));
+                if (cursor_style <= 4)
+                    SDL_RenderDrawLine(renderer,x*cw,(y+1)*ch-1,(x+1)*cw-1,(y+1)*ch-1);
+                else
+                    SDL_RenderDrawLine(renderer,x*cw,y*ch,x*cw,(y+1)*ch-1);
             }
         }
     SDL_SetRenderTarget(renderer, NULL);
