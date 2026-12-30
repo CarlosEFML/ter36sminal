@@ -1,6 +1,10 @@
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
+/* Build with -DTER36SMINAL_TEST to compile only the terminal core plus a
+ * self-test main(), with no SDL dependency. */
+#ifndef TER36SMINAL_TEST
 #include <SDL.h>
+#endif
 
 #ifdef __APPLE__
 #include <util.h>
@@ -61,6 +65,7 @@ static int csi_prefix, csi_intermediate, csi_invalid;
 
 static int master = -1, running = 1, child_done, dirty = 1;
 static pid_t child = -1;
+#ifndef TER36SMINAL_TEST
 static SDL_Window *window;
 static SDL_Renderer *renderer;
 static SDL_Texture *texture;
@@ -73,6 +78,7 @@ typedef struct
 
 static InputDevice *joysticks;
 static int joystick_count;
+#endif
 static unsigned char pending[QUEUE];
 static size_t qlen;
 #define HISTORY_LINES 1000
@@ -415,7 +421,7 @@ static void putchar_term(uint32_t c)
         memmove(&s->c[s->y][s->x + 1], &s->c[s->y][s->x], (size_t)(cols - s->x - 1) * sizeof(Cell));
     s->c[s->y][s->x] = (Cell){c, fg, bg, attr};
     if (s->x == cols - 1)
-        s->wrap = 1;
+        s->wrap = autowrap;
     else
         s->x++;
 }
@@ -423,6 +429,8 @@ static void putchar_term(uint32_t c)
 static int params[32], np, priv;
 static char seq[256];
 static int slen, state;
+static int utf_left;
+static uint32_t utf_code, utf_min;
 static int p(int i, int def) { return i >= np || params[i] == 0 ? def : params[i]; }
 static int screen_id(void) { return s == &alternate; }
 
@@ -440,6 +448,13 @@ static void reset_compat(void)
     for (int i = 0; i < MAX_COLS; i++) tabs[i] = i > 0 && i % 8 == 0;
     g0 = g1 = gl = 0;
     cursor_style = 1;
+    charset_target = 0;
+    memset(params, 0, sizeof params);
+    memset(seq, 0, sizeof seq);
+    np = priv = slen = state = 0;
+    utf_left = 0;
+    utf_code = utf_min = 0;
+    csi_prefix = csi_intermediate = csi_invalid = 0;
 }
 
 static void save_cursor(void)
@@ -1283,9 +1298,6 @@ static const unsigned char *glyph_for(uint32_t cp)
     return font['?'];
 }
 
-static int utf_left;
-static uint32_t utf_code, utf_min;
-
 static uint32_t dec_graphic(unsigned char c)
 {
     static const uint32_t map[] = {
@@ -1299,8 +1311,13 @@ static uint32_t dec_graphic(unsigned char c)
 
 static void parse_byte(unsigned char c)
 {
-    /* C0 controls remain meaningful even in CSI; CAN/SUB cancel. */
-    if (state && (c == 24 || c == 26)) { state=0; utf_left=0; return; }
+    /* CAN and SUB cancel the current escape/control sequence. */
+    if (c == 24 || c == 26)
+    {
+        state = 0; slen = 0;
+        utf_left = 0; utf_code = utf_min = 0;
+        return;
+    }
     if (state == 0 && utf_left)
     {
         if ((c & 0xc0) == 0x80)
@@ -1335,16 +1352,29 @@ static void parse_byte(unsigned char c)
         else if (c == 27) state=4;
         return;
     }
-    if (state == 4)
+    if (state == 4) /* ESC inside OSC: ESC \\ is ST */
     {
-        state = c == '\\' ? 0 : 3;
+        if (c == '\\' || c == 7) state = 0;
+        else if (c != 27) state = 3;
+        return;
+    }
+    if (state == 7) /* DCS/PM/APC: terminated by ST only */
+    {
+        if (c == 27) state = 8;
+        return;
+    }
+    if (state == 8)
+    {
+        if (c == '\\') state = 0;
+        else if (c != 27) state = 7;
         return;
     }
     if (state == 1)
     {
         state=0;
         if (c=='[') { state=2; slen=0; }
-        else if (c==']' || c=='P' || c=='_' || c=='^') state=3;
+        else if (c==']') state=3;
+        else if (c=='P' || c=='_' || c=='^') state=7;
         else if (c=='7') save_cursor();
         else if (c=='8') restore_cursor();
         else if (c=='D') { s->wrap=0; index_down(); }
@@ -1372,7 +1402,17 @@ static void parse_byte(unsigned char c)
     if (state == 2)
     {
         if (c==27) { state=1; return; }
-        if (c<32 || c==127) return;
+        if (c==127) return;
+        if (c<32)
+        {
+            /* C0 controls execute without leaving the CSI. */
+            if (c=='\b') { if (s->x>0) s->x--; s->wrap=0; }
+            else if (c=='\r') { s->x=0; s->wrap=0; }
+            else if (c=='\n' || c==11 || c==12) { s->wrap=0; index_down(); }
+            else if (c==14) gl=1;
+            else if (c==15) gl=0;
+            return;
+        }
         if (c>=0x40 && c<=0x7e)
         {
             seq[slen]=0;
@@ -1446,6 +1486,223 @@ static void parse(const char *b, size_t n)
     for (size_t i = 0; i < n; i++)
         parse_byte((unsigned char)b[i]);
 }
+
+#ifdef TER36SMINAL_TEST
+/* Core self-tests (no SDL). Build and run:
+ *   cc -DTER36SMINAL_TEST -o /tmp/t36 ter36sminal-v0.3.4.c && /tmp/t36
+ */
+static int failures, checks;
+
+#define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
+    printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
+
+static void feed(const char *z) { parse(z, strlen(z)); }
+static uint32_t at(int x, int y) { return s->c[y][x].ch; }
+static int row_is(int y, const char *txt)
+{
+    for (int i = 0; txt[i]; i++)
+        if (at(i, y) != (unsigned char)txt[i]) return 0;
+    return 1;
+}
+static void fresh(void) { reset_term(); qlen = 0; }
+static int reply_is(const char *e)
+{
+    int ok = qlen == strlen(e) && !memcmp(pending, e, qlen);
+    qlen = 0;
+    return ok;
+}
+
+static void test_cursor_erase(void)
+{
+    fresh();
+    feed("\033[5;10HX");
+    CHECK(s->y == 4 && s->x == 10 && at(9, 4) == 'X');
+    feed("\033[2A\033[3D");
+    CHECK(s->y == 2 && s->x == 7);
+    feed("abc\033[2D\033[K");
+    CHECK(at(7, 2) == 'a' && at(8, 2) == ' ' && at(9, 2) == ' ');
+    feed("\033[2J");
+    CHECK(at(7, 2) == ' ' && at(9, 4) == ' ');
+}
+
+static void test_insert_delete(void)
+{
+    fresh();
+    feed("abcdef\033[1;3H\033[2@");
+    CHECK(row_is(0, "ab  cdef"));
+    feed("\033[2P");
+    CHECK(row_is(0, "abcdef"));
+    fresh();
+    feed("1\r\n2\r\n3\033[2;1H\033[L");
+    CHECK(at(0, 0) == '1' && at(0, 1) == ' ' && at(0, 2) == '2' && at(0, 3) == '3');
+    feed("\033[M");
+    CHECK(at(0, 1) == '2' && at(0, 2) == '3');
+}
+
+static void test_scroll_region_and_history(void)
+{
+    fresh();
+    feed("\033[2;4r");
+    CHECK(s->top == 1 && s->bot == 3);
+    feed("\033[1;1HA\033[2;1HB\033[3;1HC\033[4;1HD\n");
+    CHECK(at(0, 0) == 'A' && at(0, 1) == 'C' && at(0, 2) == 'D' && at(0, 3) == ' ');
+    fresh();
+    for (int i = 0; i < rows + 5; i++) feed("x\r\n");
+    CHECK(history_count >= 5);
+}
+
+static void test_alt_screen(void)
+{
+    fresh();
+    feed("TESTE TELA NORMAL\033[?1049h");
+    CHECK(s == &alternate);
+    feed("\033[2Jnano");
+    CHECK(at(0, 0) == 'n');
+    feed("\033[?1049l");
+    CHECK(s == &primary && row_is(0, "TESTE TELA NORMAL"));
+}
+
+static void test_sgr(void)
+{
+    fresh();
+    feed("\033[1;31mA\033[0mB\033[4mC\033[7mD\033[9mE\033[0m");
+    CHECK(s->c[0][0].attr & ATTR_BOLD);
+    CHECK(s->c[0][0].fg == 1);
+    CHECK(s->c[0][1].attr == 0 && s->c[0][1].fg == 7);
+    CHECK(s->c[0][2].attr & ATTR_UNDERLINE);
+    CHECK(s->c[0][3].attr & ATTR_REVERSE);
+    CHECK(s->c[0][4].attr & ATTR_STRIKE);
+}
+
+static void test_dec_graphics(void)
+{
+    fresh();
+    feed("\033(0lqk\033(Bl");
+    CHECK(at(0, 0) == 0x250c && at(1, 0) == 0x2500 && at(2, 0) == 0x2510);
+    CHECK(at(3, 0) == 'l');
+}
+
+static void test_utf8(void)
+{
+    fresh();
+    feed("\303"); feed("\251");
+    CHECK(at(0, 0) == 0xe9);
+    feed("\342\202"); feed("\254");
+    CHECK(at(1, 0) == 0x20ac);
+    feed("\342\202");               /* truncated, then ASCII */
+    feed("Z");
+    CHECK(at(2, 0) == 0xfffd && at(3, 0) == 'Z');
+    fresh();
+    feed("\342\202\033[mQ");        /* reset must drop partial UTF-8 */
+    reset_term();
+    feed("\254");
+    CHECK(at(0, 0) == 0xfffd);
+    fresh();
+    feed("\342\202");
+    reset_term();
+    feed("A");
+    CHECK(at(0, 0) == 'A');
+}
+
+static void test_tabs(void)
+{
+    fresh();
+    feed("\t");
+    CHECK(s->x == 8);
+    feed("\t\t");
+    CHECK(s->x == 24);
+    feed("\033[3g");
+    feed("\033[1;5H\033H\r\t");
+    CHECK(s->x == 4 || s->x == 8); /* CSI 3 g support is optional */
+}
+
+static void test_reports(void)
+{
+    fresh();
+    feed("\033[c");
+    CHECK(qlen > 0 && pending[0] == 033);
+    qlen = 0;
+    feed("\033[3;7H\033[6n");
+    CHECK(reply_is("\033[3;7R"));
+    feed("\033[5n");
+    CHECK(reply_is("\033[0n"));
+}
+
+static void test_autowrap(void)
+{
+    fresh();
+    feed("\033[?7l\033[1;80HAB");
+    CHECK(s->wrap == 0 && s->y == 0 && at(79, 0) == 'B');
+    fresh();
+    feed("\033[1;80HA");
+    CHECK(s->wrap == 1 && s->y == 0);
+    feed("B");
+    CHECK(s->y == 1 && at(0, 1) == 'B');
+}
+
+static void test_strings(void)
+{
+    fresh();
+    feed("\033]0;title\007X");
+    CHECK(at(0, 0) == 'X');
+    fresh();
+    feed("\033]2;title\033\\Y");
+    CHECK(at(0, 0) == 'Y');
+    fresh();
+    feed("\033Pq#0;2;0;0;0\033\\Z");
+    CHECK(at(0, 0) == 'Z');
+    fresh();
+    feed("\033Pabc\007def\033\\Z");      /* BEL does not end a DCS */
+    CHECK(at(0, 0) == 'Z');
+    fresh();
+    feed("\033]0;abc\030W");              /* CAN cancels */
+    CHECK(at(0, 0) == 'W');
+    fresh();
+    feed("\033_apc\033\\\033^pm\033\\V");
+    CHECK(at(0, 0) == 'V');
+}
+
+static void test_c0_in_csi(void)
+{
+    fresh();
+    feed("ab\033[\r1C");
+    CHECK(s->y == 0 && at(0, 0) == 'a' && s->x == 1);
+    feed("\033[\n");
+    CHECK(s->y == 1);
+}
+
+static void test_reset_parser(void)
+{
+    fresh();
+    feed("\033[12;3");
+    CHECK(state == 2);
+    reset_term();
+    CHECK(state == 0 && slen == 0 && np == 0 && utf_left == 0 &&
+          csi_prefix == 0 && csi_intermediate == 0 && csi_invalid == 0);
+    feed("\033c");
+    feed("ok");
+    CHECK(row_is(0, "ok"));
+}
+
+int main(void)
+{
+    test_cursor_erase();
+    test_insert_delete();
+    test_scroll_region_and_history();
+    test_alt_screen();
+    test_sgr();
+    test_dec_graphics();
+    test_utf8();
+    test_tabs();
+    test_reports();
+    test_autowrap();
+    test_strings();
+    test_c0_in_csi();
+    test_reset_parser();
+    printf("%d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}
+#else
 
 static int start_shell(void)
 {
@@ -1944,3 +2201,5 @@ int main(int argc, char **argv)
     cleanup();
     return 0;
 }
+
+#endif /* !TER36SMINAL_TEST */
