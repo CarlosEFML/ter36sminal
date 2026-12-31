@@ -25,7 +25,7 @@
 #include <locale.h>
 #include <poll.h>
 
-#define TER36SMINAL_VERSION "0.3.4"
+#define TER36SMINAL_VERSION "0.3.5"
 #define MAX_COLS 80
 #define MAX_ROWS 30
 #define QUEUE 65536
@@ -58,7 +58,7 @@ static int fg = 7, bg = 0, attr, visible = 1, appcursor, insert_mode, origin_mod
 enum { ATTR_BOLD=1, ATTR_REVERSE=2, ATTR_DIM=4, ATTR_UNDERLINE=8,
        ATTR_ITALIC=16, ATTR_CONCEAL=32, ATTR_STRIKE=64 };
 typedef struct { int x,y,fg,bg,attr,wrap,origin,g0,g1,gl; } SavedCursor;
-static SavedCursor saved[2];
+static SavedCursor saved[2], saved_1049;
 static int tabs[MAX_COLS], g0, g1, gl, charset_target;
 static int cursor_style = 1; /* DECSCUSR: 1..6 */
 static int csi_prefix, csi_intermediate, csi_invalid;
@@ -445,6 +445,8 @@ static void reset_compat(void)
 {
     memset(saved, 0, sizeof saved);
     for (int i = 0; i < 2; i++) saved[i].fg = 7;
+    memset(&saved_1049, 0, sizeof saved_1049);
+    saved_1049.fg = 7;
     for (int i = 0; i < MAX_COLS; i++) tabs[i] = i > 0 && i % 8 == 0;
     g0 = g1 = gl = 0;
     cursor_style = 1;
@@ -463,9 +465,8 @@ static void save_cursor(void)
                                       origin_mode,g0,g1,gl};
 }
 
-static void restore_cursor(void)
+static void restore_cursor_from(SavedCursor *v)
 {
-    SavedCursor *v = &saved[screen_id()];
     origin_mode = v->origin;
     s->x = clamp(v->x, 0, cols - 1);
     s->y = clamp(v->y, origin_mode ? s->top : 0,
@@ -475,11 +476,20 @@ static void restore_cursor(void)
     g0=v->g0; g1=v->g1; gl=v->gl;
 }
 
+static void restore_cursor(void)
+{
+    restore_cursor_from(&saved[screen_id()]);
+}
+
 static void switch_screen(int on, int mode)
 {
     if (on && s == &primary)
     {
-        if (mode == 1049) save_cursor();
+        if (mode == 1049)
+        {
+            save_cursor();
+            saved_1049 = saved[0];
+        }
         s = &alternate;
         if (mode == 1049)
         {
@@ -493,7 +503,7 @@ static void switch_screen(int on, int mode)
     {
         if (mode == 1047) reset_screen(s);
         s = &primary;
-        if (mode == 1049) restore_cursor();
+        if (mode == 1049) restore_cursor_from(&saved_1049);
         history_view=0;
     }
 }
@@ -1309,15 +1319,23 @@ static uint32_t dec_graphic(unsigned char c)
     return c >= '`' && c <= '~' ? map[c-'`'] : c;
 }
 
+/* Execute C0 controls in ground state and inside ESC/CSI. */
+static void execute_c0(unsigned char c)
+{
+    if (c == '\b') { if (s->x > 0) s->x--; s->wrap=0; }
+    else if (c == '\t') {
+        int next=s->x+1;
+        while (next<cols-1 && !tabs[next]) next++;
+        s->x=clamp(next,0,cols-1); s->wrap=0;
+    }
+    else if (c == '\r') { s->x=0; s->wrap=0; }
+    else if (c == '\n' || c == 11 || c == 12) { s->wrap=0; index_down(); }
+    else if (c == 14) gl=1;
+    else if (c == 15) gl=0;
+}
+
 static void parse_byte(unsigned char c)
 {
-    /* CAN and SUB cancel the current escape/control sequence. */
-    if (c == 24 || c == 26)
-    {
-        state = 0; slen = 0;
-        utf_left = 0; utf_code = utf_min = 0;
-        return;
-    }
     if (state == 0 && utf_left)
     {
         if ((c & 0xc0) == 0x80)
@@ -1333,7 +1351,15 @@ static void parse_byte(unsigned char c)
             return;
         }
         utf_left = 0;
+        utf_code = utf_min = 0;
         putchar_term(0xfffd);
+    }
+    /* CAN/SUB cancel sequences after incomplete UTF-8 is reported. */
+    if (c == 24 || c == 26)
+    {
+        state = 0; slen = 0;
+        utf_left = 0; utf_code = utf_min = 0;
+        return;
     }
     if (state == 0 && c >= 128)
     {
@@ -1371,6 +1397,8 @@ static void parse_byte(unsigned char c)
     }
     if (state == 1)
     {
+        if (c == 27) return;
+        if (c < 32 || c == 127) { execute_c0(c); return; }
         state=0;
         if (c=='[') { state=2; slen=0; }
         else if (c==']') state=3;
@@ -1387,6 +1415,8 @@ static void parse_byte(unsigned char c)
     }
     if (state == 5)
     {
+        if (c == 27) { state=1; return; }
+        if (c < 32 || c == 127) { execute_c0(c); return; }
         if (c=='0' || c=='B') {
             if (charset_target) g1=c=='0'; else g0=c=='0';
         }
@@ -1396,21 +1426,16 @@ static void parse_byte(unsigned char c)
     if (state == 6)
     {
         if (c==27) state=1;
+        else if (c<32 || c==127) execute_c0(c);
         else if (c>=0x40 && c<=0x7e) state=0;
         return;
     }
     if (state == 2)
     {
         if (c==27) { state=1; return; }
-        if (c==127) return;
-        if (c<32)
+        if (c<32 || c==127)
         {
-            /* C0 controls execute without leaving the CSI. */
-            if (c=='\b') { if (s->x>0) s->x--; s->wrap=0; }
-            else if (c=='\r') { s->x=0; s->wrap=0; }
-            else if (c=='\n' || c==11 || c==12) { s->wrap=0; index_down(); }
-            else if (c==14) gl=1;
-            else if (c==15) gl=0;
+            execute_c0(c);
             return;
         }
         if (c>=0x40 && c<=0x7e)
@@ -1450,33 +1475,8 @@ static void parse_byte(unsigned char c)
         state = 1;
         return;
     }
-    if (c == 7) return;
-    if (c == 14) { gl=1; return; }
-    if (c == 15) { gl=0; return; }
-    if (c == '\r')
-    {
-        s->x = 0;
-        s->wrap = 0;
-    }
-    else if (c == '\n' || c == '\v' || c == '\f')
-    {
-        s->wrap = 0;
-        index_down();
-    }
-    else if (c == '\b')
-    {
-        if (s->x > 0)
-            s->x--;
-        s->wrap = 0;
-    }
-    else if (c == '\t')
-    {
-        int next=s->x+1;
-        while (next<cols-1 && !tabs[next]) next++;
-        s->x=clamp(next,0,cols-1);
-        s->wrap=0;
-    }
-    else if (c >= 32 && c < 127)
+    if (c < 32 || c == 127) { execute_c0(c); return; }
+    if (c >= 32 && c < 127)
         putchar_term((gl ? g1 : g0) ? dec_graphic(c) : c);
 }
 
@@ -1548,7 +1548,7 @@ static void test_scroll_region_and_history(void)
     CHECK(at(0, 0) == 'A' && at(0, 1) == 'C' && at(0, 2) == 'D' && at(0, 3) == ' ');
     fresh();
     for (int i = 0; i < rows + 5; i++) feed("x\r\n");
-    CHECK(history_count >= 5);
+    CHECK(history_count == 6); /* final newline also scrolls */
 }
 
 static void test_alt_screen(void)
@@ -1613,7 +1613,7 @@ static void test_tabs(void)
     CHECK(s->x == 24);
     feed("\033[3g");
     feed("\033[1;5H\033H\r\t");
-    CHECK(s->x == 4 || s->x == 8); /* CSI 3 g support is optional */
+    CHECK(s->x == 4);
 }
 
 static void test_reports(void)
@@ -1684,8 +1684,45 @@ static void test_reset_parser(void)
     CHECK(row_is(0, "ok"));
 }
 
+
+static void test_v035_regressions(void)
+{
+    fresh(); feed("\342\202\030X");
+    CHECK(at(0,0)==0xfffd && at(1,0)=='X');
+    fresh(); feed("\033\033[2;3HX");
+    CHECK(at(2,1)=='X');
+    fresh(); feed("\033[12;3\033[2;4HY");
+    CHECK(at(3,1)=='Y');
+    fresh(); feed("\033[\t1C");
+    CHECK(s->x==9);
+    fresh(); feed("\033[\030ABC");
+    CHECK(row_is(0,"ABC"));
+    fresh(); feed("\033]0;ignored\033\\X");
+    CHECK(row_is(0,"X"));
+    fresh(); feed("\033Pignored\007still ignored\033\\X");
+    CHECK(row_is(0,"X"));
+    fresh(); feed("\033[5;10H\033[?1049h\033[?1048h\033[20;20H\033[?1048l");
+    CHECK(s->x==0 && s->y==0);
+    feed("\033[?1049l");
+    CHECK(s==&primary && s->x==9 && s->y==4);
+    fresh(); feed("\033[?47hA\033[?47l\033[?47h");
+    CHECK(at(0,0)=='A');
+    fresh(); feed("\033[2;4r\033[?6h\033[2;3H\033[6n");
+    CHECK(reply_is("\033[2;3R"));
+    feed("\033[?6l"); CHECK(s->x==0 && s->y==0);
+    fresh(); feed("\033[38;5;196;48;5;21mX\033[39;49mY");
+    CHECK(s->c[0][0].fg==196 && s->c[0][0].bg==21);
+    CHECK(s->c[0][1].fg==7 && s->c[0][1].bg==0);
+    fresh(); feed("\033[2;5H\033[?25l\033c");
+    CHECK(visible && s==&primary && s->x==0 && s->y==0 && autowrap);
+    fresh();
+    feed("\033["); for (int i=0;i<400;i++) parse_byte('1');
+    feed("mOK"); CHECK(row_is(0,"OK"));
+}
+
 int main(void)
 {
+    test_v035_regressions();
     test_cursor_erase();
     test_insert_delete();
     test_scroll_region_and_history();
