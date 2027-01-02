@@ -1487,6 +1487,406 @@ static void parse(const char *b, size_t n)
         parse_byte((unsigned char)b[i]);
 }
 
+/* ------------------------------------------------------------------ */
+/* Terminal resize (used when the virtual keyboard opens/closes)       */
+/* ------------------------------------------------------------------ */
+
+static int base_rows; /* rows with the virtual keyboard hidden */
+
+static void resize_term(int nr)
+{
+    nr = clamp(nr, 2, MAX_ROWS);
+    if (nr == rows)
+        return;
+    Cell empty = {' ', 7, 0, 0};
+    if (nr < rows)
+    {
+        /* Primary: keep the cursor visible by pushing the top lines into
+         * scrollback. Alternate: apps redraw on SIGWINCH, so just truncate. */
+        int drop = primary.y > nr - 1 ? primary.y - (nr - 1) : 0;
+        for (int i = 0; i < drop; i++)
+            history_push(primary.c[i]);
+        if (drop)
+        {
+            memmove(primary.c[0], primary.c[drop],
+                    (size_t)(rows - drop) * sizeof primary.c[0]);
+            primary.y -= drop;
+            saved[0].y -= drop;
+            saved_1049.y -= drop;
+        }
+    }
+    else
+    {
+        /* Primary: bring lines back from scrollback, if any. */
+        int add = nr - rows < history_count ? nr - rows : history_count;
+        if (add)
+        {
+            memmove(primary.c[add], primary.c[0],
+                    (size_t)rows * sizeof primary.c[0]);
+            for (int i = 0; i < add; i++)
+            {
+                int idx = (history_head - 1 - i + HISTORY_LINES * 2) % HISTORY_LINES;
+                memcpy(primary.c[add - 1 - i], history[idx], sizeof primary.c[0]);
+            }
+            history_head = (history_head - add + HISTORY_LINES) % HISTORY_LINES;
+            history_count -= add;
+            primary.y += add;
+            saved[0].y += add;
+            saved_1049.y += add;
+        }
+        for (int y = rows + add; y < nr; y++)
+            for (int x = 0; x < MAX_COLS; x++)
+                primary.c[y][x] = empty;
+        for (int y = rows; y < nr; y++)
+            for (int x = 0; x < MAX_COLS; x++)
+                alternate.c[y][x] = empty;
+    }
+    rows = nr;
+    Screen *both[2] = {&primary, &alternate};
+    for (int i = 0; i < 2; i++)
+    {
+        both[i]->top = 0;
+        both[i]->bot = rows - 1;
+        both[i]->y = clamp(both[i]->y, 0, rows - 1);
+        both[i]->x = clamp(both[i]->x, 0, cols - 1);
+    }
+    history_view = clamp(history_view, 0, history_count);
+}
+
+/* ------------------------------------------------------------------ */
+/* Virtual keyboard core: layouts, navigation, key -> byte conversion  */
+/* ------------------------------------------------------------------ */
+
+enum { VK_ALPHA, VK_SYMBOLS, VK_FUNCS, VK_LAYOUTS };
+enum { K_CHAR, K_SPECIAL, K_SHIFT, K_CTRL, K_ALT, K_LAYOUT };
+enum { S_ESC = 1, S_TAB, S_ENTER, S_BKSP, S_UP, S_DOWN, S_LEFT, S_RIGHT,
+       S_HOME, S_END, S_PGUP, S_PGDN, S_INS, S_DEL, S_F1 /* .. S_F1+11 */ };
+
+#define VK_KEY_H 24
+#define VK_ROWS 5
+#define VK_H (VK_ROWS * VK_KEY_H + 4)
+
+typedef struct
+{
+    int visible, layout, sel;
+    int shift, shift_lock, ctrl, alt;
+} VirtualKeyboard;
+
+typedef struct
+{
+    const char *label; /* NULL for K_CHAR: drawn from code */
+    int type, code, weight, row;
+    int x, y, w, h;    /* pixels, relative to the keyboard top-left */
+} VKKey;
+
+static VirtualKeyboard vkb;
+static VKKey vkkeys[64];
+static int vknkeys, vkwidth;
+
+static int vk_shifted(void) { return vkb.shift || vkb.shift_lock; }
+
+static int us_shift(int c)
+{
+    static const char from[] = "1234567890-=[]\\;',./`";
+    static const char to[]   = "!@#$%^&*()_+{}|:\"<>?~";
+    if (c >= 'a' && c <= 'z')
+        return c - 'a' + 'A';
+    const char *q = c ? strchr(from, c) : NULL;
+    return q ? to[q - from] : c;
+}
+
+static const char *special_label(int code)
+{
+    static const char *const names[] = {
+        "", "ESC", "TAB", "ENT", "BS", "UP", "DN", "LT", "RT",
+        "HOME", "END", "PGUP", "PGDN", "INS", "DEL"};
+    static char f[12][4];
+    if (code >= S_F1)
+    {
+        int n = code - S_F1;
+        snprintf(f[n], sizeof f[n], "F%d", n + 1);
+        return f[n];
+    }
+    return names[code];
+}
+
+static void vk_add(const char *label, int type, int code, int weight, int row)
+{
+    if (vknkeys < (int)(sizeof vkkeys / sizeof vkkeys[0]))
+        vkkeys[vknkeys++] = (VKKey){label, type, code, weight, row, 0, 0, 0, 0};
+}
+static void vk_chars(const char *str, int row)
+{
+    for (; *str; str++)
+        vk_add(NULL, K_CHAR, (unsigned char)*str, 2, row);
+}
+static void vk_special(int code, int weight, int row)
+{
+    vk_add(special_label(code), K_SPECIAL, code, weight, row);
+}
+
+/* Builds the keys of one layout. The arrow cluster is part of every layout:
+ * bottom-right corner, Left and Right full height, Up/Down stacked between
+ * them with half the height each. */
+static void vk_build(int layout, int width)
+{
+    vknkeys = 0;
+    vkwidth = width;
+    if (layout == VK_ALPHA)
+    {
+        vk_chars("qwertyuiop", 0);
+        vk_chars("asdfghjkl", 1);
+        vk_chars("zxcvbnm,./", 2);
+        vk_special(S_ESC, 4, 3);
+        vk_special(S_TAB, 4, 3);
+        vk_chars("-';=\\", 3);
+    }
+    else if (layout == VK_SYMBOLS)
+    {
+        vk_chars("1234567890", 0);
+        vk_chars("!@#$%^&*()", 1);
+        vk_chars("-_=+[]{}\\|", 2);
+        vk_chars(";:'\",./?~`", 3);
+    }
+    else
+    {
+        vk_special(S_ESC, 5, 0);
+        vk_special(S_TAB, 5, 0);
+        vk_add("CTRL", K_CTRL, 0, 5, 0);
+        vk_add("ALT", K_ALT, 0, 5, 0);
+        for (int i = 0; i < 6; i++) vk_special(S_F1 + i, 3, 1);
+        for (int i = 6; i < 12; i++) vk_special(S_F1 + i, 3, 2);
+        vk_special(S_HOME, 3, 3); vk_special(S_END, 3, 3);
+        vk_special(S_PGUP, 3, 3); vk_special(S_PGDN, 3, 3);
+        vk_special(S_INS, 3, 3);  vk_special(S_DEL, 3, 3);
+    }
+    /* Bottom row (all layouts). */
+    static const char *const next_name[] = {"123", "FN", "ABC"};
+    vk_add(next_name[layout], K_LAYOUT, 0, 3, 4);
+    vk_add("SHFT", K_SHIFT, 0, 3, 4);
+    vk_add("CTRL", K_CTRL, 0, 3, 4);
+    vk_add("ALT", K_ALT, 0, 3, 4);
+    vk_add("SPACE", K_CHAR, ' ', 6, 4);
+    vk_special(S_BKSP, 3, 4);
+    vk_special(S_ENTER, 3, 4);
+    int left_keys = vknkeys;
+
+    /* Geometry of the ordinary keys. */
+    int au = width / 12;                /* arrow unit */
+    for (int r = 0; r < VK_ROWS; r++)
+    {
+        int total = 0;
+        for (int i = 0; i < left_keys; i++)
+            if (vkkeys[i].row == r) total += vkkeys[i].weight;
+        int avail = r == 4 ? width - 3 * au : width;
+        int acc = 0, x = 0;
+        for (int i = 0; i < left_keys; i++)
+        {
+            VKKey *k = &vkkeys[i];
+            if (k->row != r) continue;
+            int x2 = (acc + k->weight) * avail / total;
+            k->x = x; k->w = x2 - x - 1;
+            k->y = 2 + r * VK_KEY_H; k->h = VK_KEY_H - 1;
+            acc += k->weight; x = x2;
+        }
+    }
+    /* Arrow cluster. */
+    int ax = width - 3 * au, ay = 2 + 4 * VK_KEY_H, half = VK_KEY_H / 2;
+    vk_special(S_LEFT, 1, 4);
+    vkkeys[vknkeys - 1] = (VKKey){"LT", K_SPECIAL, S_LEFT, 1, 4, ax, ay, au - 1, VK_KEY_H - 1};
+    vk_special(S_UP, 1, 4);
+    vkkeys[vknkeys - 1] = (VKKey){"UP", K_SPECIAL, S_UP, 1, 4, ax + au, ay, au - 1, half - 1};
+    vk_special(S_DOWN, 1, 4);
+    vkkeys[vknkeys - 1] = (VKKey){"DN", K_SPECIAL, S_DOWN, 1, 4, ax + au, ay + half, au - 1, VK_KEY_H - half - 1};
+    vk_special(S_RIGHT, 1, 4);
+    vkkeys[vknkeys - 1] = (VKKey){"RT", K_SPECIAL, S_RIGHT, 1, 4, ax + 2 * au, ay, width - (ax + 2 * au) - 1, VK_KEY_H - 1};
+}
+
+/* Moves the selection geometrically; wraps around at the edges.
+ * Horizontal: nearest key on the same row. Vertical: the nearest row that is
+ * fully above/below the current key (never skipping a row), then the key
+ * horizontally closest within it. */
+static void vk_move(int dx, int dy)
+{
+    if (vkb.sel < 0 || vkb.sel >= vknkeys) vkb.sel = 0;
+    const VKKey *c = &vkkeys[vkb.sel];
+    int cx = c->x + c->w / 2, cy = c->y + c->h / 2;
+    int total_h = VK_ROWS * VK_KEY_H;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        int ox = cx, oy = cy, y0 = c->y, y1 = c->y + c->h;
+        if (pass)
+        {
+            ox -= dx * vkwidth;
+            oy -= dy * total_h;
+            y0 -= dy * total_h;
+            y1 -= dy * total_h;
+        }
+        int best = -1, best_score = 0;
+        for (int i = 0; i < vknkeys; i++)
+        {
+            if (i == vkb.sel) continue;
+            const VKKey *k = &vkkeys[i];
+            int kx = k->x + k->w / 2, ky = k->y + k->h / 2;
+            int score;
+            if (dx)
+            {
+                int along = (kx - ox) * dx, across = ky - oy;
+                if (across < 0) across = -across;
+                if (along <= 0 || across >= VK_KEY_H) continue;
+                score = along + 3 * across;
+            }
+            else
+            {
+                int gap = dy > 0 ? k->y - y1 : y0 - (k->y + k->h);
+                if (gap < 0) continue;           /* not fully above/below */
+                int across = kx - ox;
+                if (across < 0) across = -across;
+                score = gap * 1000 + across;
+            }
+            if (best < 0 || score < best_score) { best = i; best_score = score; }
+        }
+        if (best >= 0) { vkb.sel = best; return; }
+    }
+}
+
+static void vk_set_layout(int layout)
+{
+    int ocx = 0, ocy = 0;
+    if (vknkeys && vkb.sel < vknkeys)
+    {
+        ocx = vkkeys[vkb.sel].x + vkkeys[vkb.sel].w / 2;
+        ocy = vkkeys[vkb.sel].y + vkkeys[vkb.sel].h / 2;
+    }
+    vkb.layout = layout % VK_LAYOUTS;
+    vk_build(vkb.layout, vkwidth ? vkwidth : screen_w);
+    int best = 0, bd = 1 << 30;
+    for (int i = 0; i < vknkeys; i++)
+    {
+        int dx = vkkeys[i].x + vkkeys[i].w / 2 - ocx;
+        int dy = vkkeys[i].y + vkkeys[i].h / 2 - ocy;
+        int d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = i; }
+    }
+    vkb.sel = best;
+}
+
+static void vk_toggle_shift(void)
+{
+    /* off -> one-shot -> locked -> off */
+    if (vkb.shift_lock) vkb.shift_lock = vkb.shift = 0;
+    else if (vkb.shift) { vkb.shift = 0; vkb.shift_lock = 1; }
+    else vkb.shift = 1;
+}
+static void vk_toggle_ctrl(void) { vkb.ctrl = !vkb.ctrl; }
+static void vk_toggle_alt(void)  { vkb.alt = !vkb.alt; }
+
+static void vk_send_char(int c)
+{
+    if (vk_shifted()) c = us_shift(c);
+    if (vkb.ctrl)
+    {
+        if (c == ' ' || c == '2') c = 0;
+        else if (c >= '3' && c <= '7') c = c - '3' + 27;
+        else if (c == '8' || c == '?') c = 127;
+        else if (c >= 0x40 && c <= 0x7f) c &= 0x1f;
+    }
+    char b[3];
+    int n = 0;
+    if (vkb.alt) b[n++] = 033;
+    b[n++] = (char)c;
+    queue_bytes(b, (size_t)n);
+}
+
+static void vk_send_special(int code)
+{
+    int m = 1 + (vk_shifted() ? 1 : 0) + (vkb.alt ? 2 : 0) + (vkb.ctrl ? 4 : 0);
+    char b[32];
+    const char *plain = NULL;
+    char final = 0;
+    int num = 0;
+    switch (code)
+    {
+    case S_UP: final = 'A'; break;
+    case S_DOWN: final = 'B'; break;
+    case S_RIGHT: final = 'C'; break;
+    case S_LEFT: final = 'D'; break;
+    case S_HOME: final = 'H'; break;
+    case S_END: final = 'F'; break;
+    case S_INS: num = 2; break;
+    case S_DEL: num = 3; break;
+    case S_PGUP: num = 5; break;
+    case S_PGDN: num = 6; break;
+    case S_ENTER: plain = "\r"; break;
+    case S_BKSP: plain = "\x7f"; break;
+    case S_TAB: plain = vk_shifted() ? "\033[Z" : "\t"; break;
+    case S_ESC: plain = "\033"; break;
+    default:
+        if (code >= S_F1 && code < S_F1 + 12)
+        {
+            int n = code - S_F1;
+            static const int fn[] = {0, 0, 0, 0, 15, 17, 18, 19, 20, 21, 23, 24};
+            if (n < 4)
+            {
+                final = "PQRS"[n];
+                if (m == 1) snprintf(b, sizeof b, "\033O%c", final);
+                else snprintf(b, sizeof b, "\033[1;%d%c", m, final);
+                sendstr(b);
+                return;
+            }
+            num = fn[n];
+        }
+        break;
+    }
+    if (plain)
+    {
+        if (vkb.alt) sendstr("\033");
+        sendstr(plain);
+    }
+    else if (final)
+    {
+        if (m == 1)
+            snprintf(b, sizeof b, appcursor ? "\033O%c" : "\033[%c", final);
+        else
+            snprintf(b, sizeof b, "\033[1;%d%c", m, final);
+        sendstr(b);
+    }
+    else if (num)
+    {
+        if (m == 1) snprintf(b, sizeof b, "\033[%d~", num);
+        else snprintf(b, sizeof b, "\033[%d;%d~", num, m);
+        sendstr(b);
+    }
+}
+
+/* Presses a key: one-shot modifiers are consumed, Shift lock persists. */
+static void vk_press(const VKKey *k)
+{
+    int consume = 1;
+    history_view = 0;
+    dirty = 1;
+    switch (k->type)
+    {
+    case K_CHAR: vk_send_char(k->code); break;
+    case K_SPECIAL: vk_send_special(k->code); break;
+    case K_SHIFT: vk_toggle_shift(); consume = 0; break;
+    case K_CTRL: vk_toggle_ctrl(); consume = 0; break;
+    case K_ALT: vk_toggle_alt(); consume = 0; break;
+    case K_LAYOUT: vk_set_layout(vkb.layout + 1); consume = 0; break;
+    }
+    if (consume)
+    {
+        vkb.shift = vkb.ctrl = vkb.alt = 0;
+    }
+}
+
+/* Presses a key that is not necessarily on the current layout (B/X/Y). */
+static void vk_press_special(int type, int code)
+{
+    VKKey k = {NULL, type, code, 1, 0, 0, 0, 0, 0};
+    vk_press(&k);
+}
+
 #ifdef TER36SMINAL_TEST
 /* Core self-tests (no SDL). Build and run:
  *   cc -DTER36SMINAL_TEST -o /tmp/t36 ter36sminal-v0.3.4.c && /tmp/t36
@@ -1720,8 +2120,159 @@ static void test_v035_regressions(void)
     feed("mOK"); CHECK(row_is(0,"OK"));
 }
 
+static int sent_is(const char *e)
+{
+    int ok = qlen == strlen(e) && !memcmp(pending, e, qlen);
+    qlen = 0;
+    return ok;
+}
+static const VKKey *vk_find(int type, int code)
+{
+    for (int i = 0; i < vknkeys; i++)
+        if (vkkeys[i].type == type && vkkeys[i].code == code)
+            return &vkkeys[i];
+    return NULL;
+}
+static void vk_reset(void)
+{
+    memset(&vkb, 0, sizeof vkb);
+    qlen = 0;
+    appcursor = 0;
+    vk_build(VK_ALPHA, 640);
+}
+
+static void test_vk_encoding(void)
+{
+    vk_reset();
+    vk_press(vk_find(K_CHAR, 'a'));
+    CHECK(sent_is("a"));
+    vk_press(vk_find(K_SHIFT, 0));
+    vk_press(vk_find(K_CHAR, 'a'));
+    CHECK(sent_is("A") && !vkb.shift);                 /* one-shot */
+    vk_press(vk_find(K_SHIFT, 0)); vk_press(vk_find(K_SHIFT, 0));
+    CHECK(vkb.shift_lock);
+    vk_press(vk_find(K_CHAR, 'b')); vk_press(vk_find(K_CHAR, 'c'));
+    CHECK(sent_is("BC") && vkb.shift_lock);            /* locked */
+    vk_press(vk_find(K_SHIFT, 0));
+    CHECK(!vkb.shift_lock && !vkb.shift);
+    vk_press(vk_find(K_CTRL, 0)); vk_press(vk_find(K_CHAR, 'c'));
+    CHECK(sent_is("\003") && !vkb.ctrl);
+    vk_press(vk_find(K_CTRL, 0)); vk_press(vk_find(K_CHAR, 'd'));
+    CHECK(sent_is("\004"));
+    vk_press(vk_find(K_ALT, 0)); vk_press(vk_find(K_CHAR, 'x'));
+    CHECK(sent_is("\033x"));
+    vk_press(vk_find(K_SPECIAL, S_ENTER)); CHECK(sent_is("\r"));
+    vk_press(vk_find(K_SPECIAL, S_BKSP));  CHECK(sent_is("\x7f"));
+    vk_press(vk_find(K_SPECIAL, S_UP));    CHECK(sent_is("\033[A"));
+    appcursor = 1;
+    vk_press(vk_find(K_SPECIAL, S_LEFT));  CHECK(sent_is("\033OD"));
+    appcursor = 0;
+    vk_press(vk_find(K_CTRL, 0));
+    vk_press(vk_find(K_SPECIAL, S_RIGHT)); CHECK(sent_is("\033[1;5C"));
+    vk_press(vk_find(K_CHAR, ' '));        CHECK(sent_is(" "));
+    vk_set_layout(VK_SYMBOLS);             /* Shift+1 = ! */
+    vk_press(vk_find(K_SHIFT, 0)); vk_press(vk_find(K_CHAR, '1'));
+    CHECK(sent_is("!"));
+    vk_set_layout(VK_FUNCS);
+    vk_press(vk_find(K_SPECIAL, S_F1));      CHECK(sent_is("\033OP"));
+    vk_press(vk_find(K_SPECIAL, S_F1 + 4));  CHECK(sent_is("\033[15~"));
+    vk_press(vk_find(K_SPECIAL, S_F1 + 11)); CHECK(sent_is("\033[24~"));
+    vk_press(vk_find(K_SPECIAL, S_DEL));     CHECK(sent_is("\033[3~"));
+    vk_press(vk_find(K_SPECIAL, S_PGUP));    CHECK(sent_is("\033[5~"));
+    vk_press(vk_find(K_SPECIAL, S_HOME));    CHECK(sent_is("\033[H"));
+    vk_press(vk_find(K_SPECIAL, S_ESC));     CHECK(sent_is("\033"));
+    vk_press(vk_find(K_SPECIAL, S_TAB));     CHECK(sent_is("\t"));
+}
+
+static void test_vk_layout_geometry(void)
+{
+    for (int l = 0; l < VK_LAYOUTS; l++)
+    {
+        vk_build(l, 640);
+        const VKKey *L = vk_find(K_SPECIAL, S_LEFT), *R = vk_find(K_SPECIAL, S_RIGHT);
+        const VKKey *U = vk_find(K_SPECIAL, S_UP), *D = vk_find(K_SPECIAL, S_DOWN);
+        CHECK(L && R && U && D);
+        CHECK(U->x == D->x && U->x > L->x && U->x < R->x);   /* Up/Down between */
+        CHECK(U->y == L->y && D->y > U->y);
+        CHECK(U->h * 2 <= L->h + 1 && D->h * 2 <= L->h + 1); /* half height */
+        CHECK(R->x + R->w <= 640 && L->y + L->h <= VK_H);
+        for (int i = 0; i < vknkeys; i++)
+            for (int j = i + 1; j < vknkeys; j++)
+            {
+                const VKKey *a = &vkkeys[i], *b = &vkkeys[j];
+                int ov = a->x < b->x + b->w && b->x < a->x + a->w &&
+                         a->y < b->y + b->h && b->y < a->y + a->h;
+                CHECK(!ov);
+            }
+    }
+}
+
+static void test_vk_navigation(void)
+{
+    vk_reset();
+    vkb.sel = (int)(vk_find(K_CHAR, 'q') - vkkeys);
+    vk_move(1, 0);
+    CHECK(vkkeys[vkb.sel].code == 'w');
+    vk_move(-1, 0); vk_move(-1, 0);                  /* wraps to the end of row */
+    CHECK(vkkeys[vkb.sel].code == 'p');
+    vk_move(0, 1);
+    CHECK(vkkeys[vkb.sel].row == 1);
+    vkb.sel = (int)(vk_find(K_SPECIAL, S_UP) - vkkeys);
+    vk_move(0, 1);
+    CHECK(vkkeys[vkb.sel].code == S_DOWN);
+    vk_move(1, 0);
+    CHECK(vkkeys[vkb.sel].code == S_RIGHT);
+    vk_move(-1, 0); vk_move(-1, 0);
+    CHECK(vkkeys[vkb.sel].code == S_LEFT);
+    /* Up from N must land on the home row (h/j), not skip to the Y row. */
+    vkb.sel = (int)(vk_find(K_CHAR, 'n') - vkkeys);
+    vk_move(0, -1);
+    CHECK(vkkeys[vkb.sel].row == 1);
+    vk_move(0, -1);
+    CHECK(vkkeys[vkb.sel].row == 0);
+    for (int r = 0; r < 4; r++) vk_move(0, 1);
+    CHECK(vkkeys[vkb.sel].row == 4);
+    vk_move(0, 1);                                   /* wraps to the top */
+    CHECK(vkkeys[vkb.sel].row == 0);
+    vkb.sel = (int)(vk_find(K_SPECIAL, S_DOWN) - vkkeys);
+    vk_move(0, -1);
+    CHECK(vkkeys[vkb.sel].code == S_UP);
+    vk_move(0, -1);
+    CHECK(vkkeys[vkb.sel].row == 3);
+    vk_set_layout(VK_SYMBOLS);
+    CHECK(vkb.sel >= 0 && vkb.sel < vknkeys);
+}
+
+static void test_resize(void)
+{
+    fresh();
+    int full = rows;
+    for (int i = 0; i < 40; i++) { char b[16]; snprintf(b, sizeof b, "L%d\r\n", i); feed(b); }
+    feed("prompt");
+    int hist = history_count;
+    CHECK(s->y == full - 1);
+    resize_term(full - 8);
+    CHECK(rows == full - 8 && s->y == rows - 1 && history_count == hist + 8);
+    CHECK(row_is(rows - 1, "prompt"));
+    feed("\r\nnext");
+    CHECK(row_is(rows - 1, "next") && row_is(rows - 2, "prompt"));
+    resize_term(full);
+    CHECK(rows == full && s->bot == rows - 1 && s->top == 0);
+    CHECK(s->y < rows && row_is(s->y, "next"));
+    fresh();                                      /* alternate screen */
+    feed("\033[?1049h\033[1;1Hvim");
+    resize_term(rows - 8);
+    resize_term(rows + 8);
+    CHECK(s == &alternate && at(0, 0) == 'v' && at(0, rows - 1) == ' ');
+    feed("\033[?1049l");
+}
+
 int main(void)
 {
+    test_vk_encoding();
+    test_vk_layout_geometry();
+    test_vk_navigation();
+    test_resize();
     test_v035_regressions();
     test_cursor_erase();
     test_insert_delete();
@@ -1866,6 +2417,95 @@ static void rgb(uint32_t c) {
     SDL_SetRenderDrawColor(renderer, (c >> 16) & 255, (c >> 8) & 255, c & 255, 255); 
 }
 
+static void vk_draw_text(const char *txt, int cx, int cy, uint32_t color)
+{
+    int n = (int)strlen(txt);
+    int x0 = cx - n * 4, y0 = cy - 8;
+    rgb(color);
+    for (int i = 0; i < n; i++)
+    {
+        const unsigned char *g = glyph_for((unsigned char)txt[i]);
+        for (int j = 0; j < 16; j++)
+            for (int b = 0; b < 8; b++)
+                if (g[j] & (128u >> b))
+                    SDL_RenderDrawPoint(renderer, x0 + i * 8 + b, y0 + j);
+    }
+}
+
+static void vk_draw_arrow(const VKKey *k, int oy, uint32_t color)
+{
+    int cx = k->x + k->w / 2, cy = oy + k->y + k->h / 2;
+    int r = k->h / 2 - 2 < 5 ? k->h / 2 - 2 : 5;
+    if (r < 2) r = 2;
+    rgb(color);
+    for (int i = 0; i <= r; i++) /* filled triangle, apex first */
+    {
+        switch (k->code)
+        {
+        case S_UP:    SDL_RenderDrawLine(renderer, cx - i, cy - r / 2 + i, cx + i, cy - r / 2 + i); break;
+        case S_DOWN:  SDL_RenderDrawLine(renderer, cx - i, cy + r / 2 - i, cx + i, cy + r / 2 - i); break;
+        case S_LEFT:  SDL_RenderDrawLine(renderer, cx - r / 2 + i, cy - i, cx - r / 2 + i, cy + i); break;
+        case S_RIGHT: SDL_RenderDrawLine(renderer, cx + r / 2 - i, cy - i, cx + r / 2 - i, cy + i); break;
+        }
+    }
+}
+
+static void draw_keyboard(void)
+{
+    int oy = screen_h - VK_H;
+    SDL_Rect panel = {0, oy, screen_w, VK_H};
+    rgb(0x1a1a1a);
+    SDL_RenderFillRect(renderer, &panel);
+    for (int i = 0; i < vknkeys; i++)
+    {
+        const VKKey *k = &vkkeys[i];
+        int active = (k->type == K_SHIFT && vk_shifted()) ||
+                     (k->type == K_CTRL && vkb.ctrl) ||
+                     (k->type == K_ALT && vkb.alt);
+        SDL_Rect r = {k->x, oy + k->y, k->w, k->h};
+        rgb(i == vkb.sel ? 0xd9a400 : active ? 0x2a6fd6 : 0x3c3c3c);
+        SDL_RenderFillRect(renderer, &r);
+        uint32_t ink = i == vkb.sel ? 0x000000 : 0xf0f0f0;
+        if (k->type == K_SPECIAL && k->code >= S_UP && k->code <= S_RIGHT)
+        {
+            vk_draw_arrow(k, oy, ink);
+            continue;
+        }
+        char one[2] = {0, 0};
+        const char *label = k->label;
+        if (!label)
+        {
+            int c = k->code;
+            one[0] = (char)(vk_shifted() ? us_shift(c) : c);
+            label = one;
+        }
+        if (k->type == K_SHIFT && vkb.shift_lock)
+            label = "LOCK";
+        vk_draw_text(label, k->x + k->w / 2, oy + k->y + k->h / 2, ink);
+    }
+}
+
+/* Opens/closes the keyboard and resizes the terminal and the PTY. */
+static void vk_set_visible(int on)
+{
+    if (on == vkb.visible)
+        return;
+    vkb.visible = on;
+    int nr = on ? (screen_h - VK_H) / ch : base_rows;
+    if (nr < 2) nr = 2;
+    resize_term(nr);
+    if (master >= 0)
+    {
+        struct winsize ws = {0};
+        ws.ws_col = cols;
+        ws.ws_row = rows;
+        ws.ws_xpixel = screen_w;
+        ws.ws_ypixel = rows * ch;
+        ioctl(master, TIOCSWINSZ, &ws);
+    }
+    dirty = 1;
+}
+
 static void draw(void)
 {
     dirty = 0;
@@ -1950,6 +2590,8 @@ static void draw(void)
                     SDL_RenderDrawLine(renderer,x*cw,y*ch,x*cw,(y+1)*ch-1);
             }
         }
+    if (vkb.visible)
+        draw_keyboard();
     SDL_SetRenderTarget(renderer, NULL);
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
@@ -2016,41 +2658,206 @@ static void open_joysticks(void)
     }
 }
 
+/* Reads SELECT/START of one device. Returns 0 when the device has no usable
+ * SELECT/START (mapped controller lacking BACK/START, or too few raw buttons).
+ * With mapped_only, the raw button fallback is skipped. */
+static int read_select_start(InputDevice *device, int *select_pressed,
+                             int *start_pressed, int mapped_only)
+{
+    *select_pressed = *start_pressed = 0;
+    if (!SDL_JoystickGetAttached(device->joystick))
+        return 0;
+    if (device->controller &&
+        SDL_GameControllerGetAttached(device->controller) &&
+        SDL_GameControllerGetBindForButton(device->controller, SDL_CONTROLLER_BUTTON_BACK).bindType != SDL_CONTROLLER_BINDTYPE_NONE &&
+        SDL_GameControllerGetBindForButton(device->controller, SDL_CONTROLLER_BUTTON_START).bindType != SDL_CONTROLLER_BINDTYPE_NONE)
+    {
+        *select_pressed = SDL_GameControllerGetButton(device->controller,
+                                                      SDL_CONTROLLER_BUTTON_BACK);
+        *start_pressed = SDL_GameControllerGetButton(device->controller,
+                                                     SDL_CONTROLLER_BUTTON_START);
+        return 1;
+    }
+    if (mapped_only)
+        return 0;
+    /* Older SDL versions or incomplete mappings use the raw pair. */
+    if (SDL_JoystickNumButtons(device->joystick) <= RAW_SELECT_BUTTON ||
+        SDL_JoystickNumButtons(device->joystick) <= RAW_START_BUTTON)
+        return 0;
+    *select_pressed = SDL_JoystickGetButton(device->joystick, RAW_SELECT_BUTTON);
+    *start_pressed = SDL_JoystickGetButton(device->joystick, RAW_START_BUTTON);
+    return 1;
+}
+
+static int start_held(void)
+{
+    SDL_JoystickUpdate();
+    for (int i = 0; i < joystick_count; i++)
+    {
+        int sel, st;
+        if (read_select_start(&joysticks[i], &sel, &st, 0) && st)
+            return 1;
+    }
+    return 0;
+}
+
 static void check_exit_buttons(void)
 {
     SDL_GameControllerUpdate();
     SDL_JoystickUpdate();
     for (int i = 0; i < joystick_count; i++)
     {
-        InputDevice *device = &joysticks[i];
         int select_pressed, start_pressed;
-        if (!SDL_JoystickGetAttached(device->joystick))
+        if (!read_select_start(&joysticks[i], &select_pressed, &start_pressed, 0))
             continue;
-        if (device->controller &&
-            SDL_GameControllerGetAttached(device->controller) &&
-            SDL_GameControllerGetBindForButton(device->controller, SDL_CONTROLLER_BUTTON_BACK).bindType != SDL_CONTROLLER_BINDTYPE_NONE &&
-            SDL_GameControllerGetBindForButton(device->controller, SDL_CONTROLLER_BUTTON_START).bindType != SDL_CONTROLLER_BINDTYPE_NONE)
-        {
-            select_pressed = SDL_GameControllerGetButton(device->controller,
-                                                         SDL_CONTROLLER_BUTTON_BACK);
-            start_pressed = SDL_GameControllerGetButton(device->controller,
-                                                        SDL_CONTROLLER_BUTTON_START);
-        }
-        else
-        {
-            /* Older SDL versions or incomplete mappings use the raw pair. */
-            if (SDL_JoystickNumButtons(device->joystick) <= RAW_SELECT_BUTTON ||
-                SDL_JoystickNumButtons(device->joystick) <= RAW_START_BUTTON)
-                continue;
-            select_pressed = SDL_JoystickGetButton(device->joystick, RAW_SELECT_BUTTON);
-            start_pressed = SDL_JoystickGetButton(device->joystick, RAW_START_BUTTON);
-        }
         if (select_pressed && start_pressed)
         {
             running = 0;
             return;
         }
     }
+}
+
+/* ---- Virtual keyboard input (R36S buttons) ---- */
+
+/* Raw joystick fallback (devices without a game controller mapping).
+ * Override at build time with -DRAW_A_BUTTON=n etc. */
+#ifndef RAW_A_BUTTON
+#define RAW_A_BUTTON 0
+#endif
+#ifndef RAW_B_BUTTON
+#define RAW_B_BUTTON 1
+#endif
+#ifndef RAW_X_BUTTON
+#define RAW_X_BUTTON 2
+#endif
+#ifndef RAW_Y_BUTTON
+#define RAW_Y_BUTTON 3
+#endif
+#ifndef RAW_L1_BUTTON
+#define RAW_L1_BUTTON 4
+#endif
+#ifndef RAW_R1_BUTTON
+#define RAW_R1_BUTTON 5
+#endif
+#ifndef RAW_L2_BUTTON
+#define RAW_L2_BUTTON 6
+#endif
+#ifndef RAW_R2_BUTTON
+#define RAW_R2_BUTTON 7
+#endif
+
+enum { VB_A, VB_B, VB_X, VB_Y, VB_L1, VB_R1, VB_L2, VB_R2, VB_SELECT,
+       VB_UP, VB_DOWN, VB_LEFT, VB_RIGHT };
+
+static void vk_button(int b)
+{
+    if (b == VB_SELECT)
+    {
+        if (!start_held())
+            vk_set_visible(!vkb.visible);
+        return;
+    }
+    if (!vkb.visible)
+        return;
+    switch (b)
+    {
+    case VB_A:
+        if (vkb.sel >= 0 && vkb.sel < vknkeys) vk_press(&vkkeys[vkb.sel]);
+        break;
+    case VB_B: vk_press_special(K_SPECIAL, S_BKSP); break;
+    case VB_X: vk_press_special(K_CHAR, ' '); break;
+    case VB_Y: vk_press_special(K_SPECIAL, S_ENTER); break;
+    case VB_L1: vk_press_special(K_SHIFT, 0); break;
+    case VB_R1: vk_press_special(K_LAYOUT, 0); break;
+    case VB_L2: vk_press_special(K_CTRL, 0); break;
+    case VB_R2: vk_press_special(K_ALT, 0); break;
+    case VB_UP: vk_move(0, -1); break;
+    case VB_DOWN: vk_move(0, 1); break;
+    case VB_LEFT: vk_move(-1, 0); break;
+    case VB_RIGHT: vk_move(1, 0); break;
+    }
+    dirty = 1;
+}
+
+static InputDevice *find_device(SDL_JoystickID id)
+{
+    for (int i = 0; i < joystick_count; i++)
+        if (joysticks[i].id == id)
+            return &joysticks[i];
+    return NULL;
+}
+
+static void controller_button_event(const SDL_ControllerButtonEvent *e)
+{
+    switch (e->button)
+    {
+    case SDL_CONTROLLER_BUTTON_A: vk_button(VB_A); break;
+    case SDL_CONTROLLER_BUTTON_B: vk_button(VB_B); break;
+    case SDL_CONTROLLER_BUTTON_X: vk_button(VB_X); break;
+    case SDL_CONTROLLER_BUTTON_Y: vk_button(VB_Y); break;
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: vk_button(VB_L1); break;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: vk_button(VB_R1); break;
+    case SDL_CONTROLLER_BUTTON_BACK: vk_button(VB_SELECT); break;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP: vk_button(VB_UP); break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN: vk_button(VB_DOWN); break;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT: vk_button(VB_LEFT); break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: vk_button(VB_RIGHT); break;
+    default: break;
+    }
+}
+
+static void controller_axis_event(const SDL_ControllerAxisEvent *e)
+{
+    static int l2_down, r2_down;
+    int down = e->value > 16000;
+    if (e->axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT)
+    {
+        if (down && !l2_down) vk_button(VB_L2);
+        l2_down = down;
+    }
+    else if (e->axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
+    {
+        if (down && !r2_down) vk_button(VB_R2);
+        r2_down = down;
+    }
+}
+
+static void joy_button_event(const SDL_JoyButtonEvent *e)
+{
+    InputDevice *d = find_device(e->which);
+    if (!d)
+        return;
+    int b = e->button;
+    if (d->controller)
+    {
+        /* Mapped controllers use the controller events; only SELECT is
+         * taken from the raw index when the mapping has no BACK binding. */
+        int sel, st;
+        if (b == RAW_SELECT_BUTTON && !read_select_start(d, &sel, &st, 1))
+            vk_button(VB_SELECT);
+        return;
+    }
+    if (b == RAW_SELECT_BUTTON) vk_button(VB_SELECT);
+    else if (b == RAW_A_BUTTON) vk_button(VB_A);
+    else if (b == RAW_B_BUTTON) vk_button(VB_B);
+    else if (b == RAW_X_BUTTON) vk_button(VB_X);
+    else if (b == RAW_Y_BUTTON) vk_button(VB_Y);
+    else if (b == RAW_L1_BUTTON) vk_button(VB_L1);
+    else if (b == RAW_R1_BUTTON) vk_button(VB_R1);
+    else if (b == RAW_L2_BUTTON) vk_button(VB_L2);
+    else if (b == RAW_R2_BUTTON) vk_button(VB_R2);
+}
+
+static void joy_hat_event(const SDL_JoyHatEvent *e)
+{
+    InputDevice *d = find_device(e->which);
+    if (!d || d->controller)
+        return;
+    if (e->value & SDL_HAT_UP) vk_button(VB_UP);
+    if (e->value & SDL_HAT_DOWN) vk_button(VB_DOWN);
+    if (e->value & SDL_HAT_LEFT) vk_button(VB_LEFT);
+    if (e->value & SDL_HAT_RIGHT) vk_button(VB_RIGHT);
 }
 
 static void cleanup(void)
@@ -2176,6 +2983,9 @@ int main(int argc, char **argv)
         cleanup();
         return 1;
     }
+    base_rows = rows;
+    vkwidth = screen_w;
+    vk_set_layout(VK_ALPHA);
     reset_term();
     if (start_shell() < 0)
     {
@@ -2199,7 +3009,21 @@ int main(int argc, char **argv)
                      e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED)
                 open_joysticks();
             else if (e.type == SDL_JOYBUTTONDOWN)
+            {
                 check_exit_buttons();
+                if (running)
+                    joy_button_event(&e.jbutton);
+            }
+            else if (e.type == SDL_JOYHATMOTION)
+                joy_hat_event(&e.jhat);
+            else if (e.type == SDL_CONTROLLERBUTTONDOWN)
+            {
+                check_exit_buttons();
+                if (running)
+                    controller_button_event(&e.cbutton);
+            }
+            else if (e.type == SDL_CONTROLLERAXISMOTION)
+                controller_axis_event(&e.caxis);
             else if (e.type == SDL_KEYDOWN)
                 key(e.key);
             else if (e.type == SDL_TEXTINPUT && !(SDL_GetModState() & KMOD_CTRL))
